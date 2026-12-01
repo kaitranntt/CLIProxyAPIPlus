@@ -125,12 +125,13 @@ func TestUnixPluginReloadAfterShutdownUsesReplacedFile(t *testing.T) {
 	if second.handle == firstHandle {
 		t.Fatal("second handle reuses the first image after the plugin file changed")
 	}
-	_ = testShutdownCallCount(t, secondClient)
+	baselineCalls := testShutdownCallCount(t, secondClient)
 
 	secondClient.Shutdown()
 
-	// Reopening even without a content change loads a fresh shadow copy so
-	// a shut-down Go runtime and its package globals are never reused.
+	// Reopening without a content change must map a fresh image: native Go
+	// images stay mapped after shutdown, and reusing one would also reuse
+	// its shut-down package globals (see TestAcquireShadowPluginLoadDoesNotReuseResidentImage).
 	thirdClient, errOpenThird := dynamicLibraryLoader{}.Open(file, host)
 	if errOpenThird != nil {
 		t.Fatalf("Open() third error = %v", errOpenThird)
@@ -139,8 +140,14 @@ func TestUnixPluginReloadAfterShutdownUsesReplacedFile(t *testing.T) {
 	if !okThird {
 		t.Fatalf("Open() third client type = %T, want *dynamicLibraryClient", thirdClient)
 	}
-	if third.handle == second.handle {
-		t.Fatalf("third handle = %v, want fresh image handle distinct from shut-down handle %v", third.handle, second.handle)
+	if third.handle == nil {
+		t.Fatal("third client handle is nil")
+	}
+	if third.handle == second.handle || third.handle == firstHandle {
+		t.Fatalf("third handle = %v, must not reuse prior handles (first=%v, second=%v)", third.handle, firstHandle, second.handle)
+	}
+	if third.tempPath == second.tempPath {
+		t.Fatalf("third tempPath = %q, want distinct reload shadow copy", third.tempPath)
 	}
 	respThird, errCallThird := thirdClient.Call(context.Background(), "test.marker", nil)
 	if errCallThird != nil {
@@ -149,8 +156,8 @@ func TestUnixPluginReloadAfterShutdownUsesReplacedFile(t *testing.T) {
 	if string(respThird) != "v2" {
 		t.Fatalf("Call() third response = %q, want v2", respThird)
 	}
-	if gotCalls := testShutdownCallCount(t, thirdClient); gotCalls != 0 {
-		t.Fatalf("plugin shutdown calls = %d, want 0 for fresh instance", gotCalls)
+	if gotCalls := testShutdownCallCount(t, thirdClient); gotCalls != baselineCalls {
+		t.Fatalf("plugin shutdown calls = %d, want fresh image baseline %d", gotCalls, baselineCalls)
 	}
 	thirdClient.Shutdown()
 }
