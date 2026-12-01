@@ -407,9 +407,10 @@ func TestRegisterModelsForAuth_AntigravityFetchesWebSearchCapability(t *testing.
 					},
 					"fetched-only-search-model": {
 						"displayName": "Fetched Only Search Model"
-					}
+					},
+					"not-enabled": {"enabled": false}
 				},
-				"webSearchModelIds": ["gemini-3.1-flash-lite", "fetched-only-search-model"]
+				"webSearchModelIds": ["gemini-3.1-flash-lite", "fetched-only-search-model", "capability-only"]
 			}`))
 	}))
 	defer server.Close()
@@ -462,6 +463,8 @@ func TestRegisterModelsForAuth_AntigravityFetchesWebSearchCapability(t *testing.
 			staticOnlyModel = model
 		case "fetched-only-search-model":
 			fetchedOnlyModel = model
+		case "capability-only", "not-enabled":
+			t.Fatalf("model without an enabled descriptor was registered: %s", model.ID)
 		}
 	}
 	if webSearchModel == nil {
@@ -480,8 +483,8 @@ func TestRegisterModelsForAuth_AntigravityFetchesWebSearchCapability(t *testing.
 	if agentModel != nil || staticOnlyModel != nil {
 		t.Fatal("models absent from the account catalog must not be registered")
 	}
-	if fetchedOnlyModel != nil {
-		t.Fatalf("fetched-only model should not be registered: %#v", fetchedOnlyModel)
+	if fetchedOnlyModel == nil || !fetchedOnlyModel.SupportsWebSearch || fetchedOnlyModel.DisplayName != "Fetched Only Search Model" {
+		t.Fatalf("verified fetched-only model lost its descriptor or capability: %#v", fetchedOnlyModel)
 	}
 }
 

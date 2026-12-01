@@ -238,6 +238,8 @@ func MaskSensitiveHeaderValue(key, value string) string {
 		lowerKey == "set-cookie",
 		lowerKey == "proxy-authorization":
 		return HideAPIKey(value)
+	case lowerKey == "copilot-session-token":
+		return "[REDACTED]"
 	case strings.Contains(lowerKey, "authorization"):
 		return MaskAuthorizationHeader(value)
 	case strings.Contains(lowerKey, "api-key"),

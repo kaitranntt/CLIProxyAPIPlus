@@ -27,7 +27,7 @@ type captureClaudeUsagePlugin struct {
 }
 
 func (p *captureClaudeUsagePlugin) HandleUsage(_ context.Context, record usage.Record) {
-	if p == nil || record.Provider != "claude" {
+	if p == nil || p.authID == "" || record.Provider != "claude" || record.AuthID != p.authID {
 		return
 	}
 	if p.authID != "" && record.AuthID != p.authID {
@@ -45,6 +45,66 @@ func (p *captureClaudeUsagePlugin) HandleUsage(_ context.Context, record usage.R
 type noopClaudeUsagePlugin struct{}
 
 func (noopClaudeUsagePlugin) HandleUsage(context.Context, usage.Record) {}
+
+func TestCaptureClaudeUsagePlugin_IgnoresOtherAuthIDs(t *testing.T) {
+	authID := t.Name()
+	plugin := &captureClaudeUsagePlugin{
+		authID:  authID,
+		records: make(chan usage.Record, 4),
+	}
+
+	plugin.HandleUsage(context.Background(), usage.Record{
+		Provider: "claude",
+		AuthID:   "other-claude-fixture",
+		Failed:   true,
+		Detail:   usage.Detail{InputTokens: 999, OutputTokens: 888},
+	})
+	plugin.HandleUsage(context.Background(), usage.Record{
+		Provider: "claude",
+		AuthID:   "",
+		Failed:   true,
+		Detail:   usage.Detail{InputTokens: 777, OutputTokens: 666},
+	})
+	plugin.HandleUsage(context.Background(), usage.Record{
+		Provider: "openai",
+		AuthID:   authID,
+		Detail:   usage.Detail{InputTokens: 555, OutputTokens: 444},
+	})
+
+	select {
+	case rec := <-plugin.records:
+		t.Fatalf("captured foreign usage record (provider=%q, authID=%q), want it ignored", rec.Provider, rec.AuthID)
+	default:
+	}
+
+	plugin.HandleUsage(context.Background(), usage.Record{
+		Provider: "claude",
+		AuthID:   authID,
+		Detail:   usage.Detail{InputTokens: 100, OutputTokens: 15},
+	})
+
+	select {
+	case rec := <-plugin.records:
+		if rec.AuthID != authID || rec.Detail.InputTokens != 100 || rec.Detail.OutputTokens != 15 {
+			t.Fatalf("unexpected captured record: %+v", rec)
+		}
+	default:
+		t.Fatal("expected matching Claude usage record to be captured")
+	}
+
+	unscoped := &captureClaudeUsagePlugin{
+		records: make(chan usage.Record, 1),
+	}
+	unscoped.HandleUsage(context.Background(), usage.Record{
+		Provider: "claude",
+		AuthID:   "",
+	})
+	select {
+	case rec := <-unscoped.records:
+		t.Fatalf("unscoped capture plugin unexpectedly captured record: %+v", rec)
+	default:
+	}
+}
 
 func TestClaudeExecutor_ExecuteStream_Translated_ClientDisconnectAfterTerminalEventIsNotFailed(t *testing.T) {
 	const streamData = "event: message_start\n" +
@@ -79,7 +139,7 @@ func TestClaudeExecutor_ExecuteStream_Translated_ClientDisconnectAfterTerminalEv
 		server.Close()
 	}()
 
-	authID := "test-claude-stream-term-translated"
+	authID := t.Name()
 	pluginName := "test-claude-translated-disconnect"
 	plugin := &captureClaudeUsagePlugin{
 		authID:  authID,
@@ -179,7 +239,7 @@ func TestClaudeExecutor_ExecuteStream_Passthrough_ClientDisconnectAfterTerminalE
 		server.Close()
 	}()
 
-	authID := "test-claude-stream-term-passthrough"
+	authID := t.Name()
 	pluginName := "test-claude-passthrough-disconnect"
 	plugin := &captureClaudeUsagePlugin{
 		authID:  authID,

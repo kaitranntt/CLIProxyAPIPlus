@@ -176,6 +176,12 @@ type Service struct {
 	antigravityRefreshPending map[string]*antigravityModelRefreshRequest
 	antigravityPersistPending map[string]*antigravityHintPersistRequest
 	antigravityPersistActive  map[string]*antigravityHintPersistRequest
+	// Antigravity published snapshot provenance and removal/disable fences owned by
+	// this Service instance; protected by antigravityCapabilityMu.
+	antigravityPublishedSnapshots map[string]antigravityPublishedSnapshotRef
+	antigravityRemovedEpochs      map[string]antigravityRemovedEpochEntry
+	antigravitySnapshotsClosed    bool
+	antigravitySuppressionOwner   atomic.Uint64
 }
 
 // GetWatcher returns the active watcher for integrations that need to trigger
