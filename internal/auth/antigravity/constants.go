@@ -4,6 +4,7 @@ package antigravity
 import (
 	"os"
 	"strings"
+	"time"
 )
 
 // OAuth client credentials and configuration
@@ -34,12 +35,20 @@ func OAuthClientSecret() string {
 	return DefaultClientSecret
 }
 
+// AICodeScope is the OAuth scope required for downscoped aicode.googleapis.com tokens.
+const AICodeScope = "https://www.googleapis.com/auth/aicode"
+
+// AICodeScopeMissingCooldown is the exact 1-hour (3600s) cooldown applied when
+// an OAuth /token exchange rejects auth/aicode or returns a non-exact scope,
+// matching Antigravity Hub 2.36.0 (CL 1031268331).
+const AICodeScopeMissingCooldown = 1 * time.Hour
+
 // Scopes defines the OAuth scopes required for Antigravity authentication
 var Scopes = []string{
 	"https://www.googleapis.com/auth/cloud-platform",
 	"https://www.googleapis.com/auth/userinfo.email",
 	"https://www.googleapis.com/auth/userinfo.profile",
-	"https://www.googleapis.com/auth/aicode",
+	AICodeScope,
 	"https://www.googleapis.com/auth/cclog",
 	"https://www.googleapis.com/auth/experimentsandconfigs",
 }
@@ -53,7 +62,12 @@ const (
 
 // Antigravity API configuration
 const (
-	APIEndpoint      = "https://cloudcode-pa.googleapis.com"
-	DailyAPIEndpoint = "https://daily-cloudcode-pa.googleapis.com"
-	APIVersion       = "v1internal"
+	APIEndpoint                     = "https://cloudcode-pa.googleapis.com"
+	DailyAPIEndpoint                = "https://daily-cloudcode-pa.googleapis.com"
+	APIVersion                      = "v1internal"
+	AICodeAPIEndpoint               = "https://aicode.googleapis.com"
+	AICodePreprodAPIEndpoint        = "https://preprod-aicode.sandbox.googleapis.com"
+	AICodeAPIVersion                = "v1alpha"
+	AICodeClaimBankedQuotaResetPath = "/v1alpha:claimBankedQuotaReset"
+	BusinessAICodeAPIEndpoint       = "https://businessaicode.googleapis.com"
 )

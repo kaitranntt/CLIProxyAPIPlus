@@ -271,7 +271,7 @@ func (m *Manager) newFallbackAttempt(ctx context.Context, candidate internalconf
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, auth := range m.auths {
-		if auth.Disabled || auth.Status == StatusDisabled || !eligibility.allows(auth) || (pinned != "" && auth.ID != pinned) || !strings.EqualFold(executorKeyFromAuth(auth), candidate.Provider) || !m.authSupportsRouteModel(registry.GetGlobalRegistry(), auth, candidate.Model) {
+		if auth.Disabled || auth.Status == StatusDisabled || !eligibility.allows(auth, candidate.Model) || (pinned != "" && auth.ID != pinned) || !strings.EqualFold(executorKeyFromAuth(auth), candidate.Provider) || !m.authSupportsRouteModel(registry.GetGlobalRegistry(), auth, candidate.Model) {
 			continue
 		}
 		model := m.selectionModelKeyForAuth(auth, candidate.Model)

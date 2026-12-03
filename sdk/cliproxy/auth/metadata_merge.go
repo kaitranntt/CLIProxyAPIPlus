@@ -41,6 +41,17 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 		if IsAuthTokenPayloadKey(k) {
 			continue
 		}
+		if strings.EqualFold(strings.TrimSpace(target.Provider), "antigravity") {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "scope", "aicode_scope_granted":
+				// These describe the current OAuth grant, not operator policy.
+				continue
+			case "antigravity_capability_hints":
+				if granted, known := target.Metadata["aicode_scope_granted"].(bool); known && !granted {
+					continue
+				}
+			}
+		}
 		if strings.EqualFold(strings.TrimSpace(target.Provider), "meta") {
 			switch CanonicalCredentialMetadataKey(k) {
 			case "api_key", "dca_token", "dca_expired", "dca_expires_at":
@@ -81,6 +92,9 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 	}
 
 	merged.CodexRefreshPatch = updated.CodexRefreshPatch
+	if updated.antigravityOAuthLineage.grant == antigravityOAuthTokenBinding(merged) {
+		merged.antigravityOAuthLineage = updated.antigravityOAuthLineage
+	}
 
 	// 1. Refresh Lifecycle Timestamps
 	applyPreservedRejectedTokens(current, merged, true)
@@ -125,6 +139,9 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 			merged.Status = StatusActive
 		}
 		merged.Metadata["disabled"] = false
+		if baseDisabled {
+			clearTOSViolationMetadata(merged)
+		}
 
 		if hasNewConcurrentError {
 			// A new error occurred concurrently (e.g. 503, 429, timeout). Preserve it.
@@ -144,6 +161,7 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 			merged.StatusMessage = current.StatusMessage
 		} else if (updated.Status == StatusActive || updated.Status == "" || (baseDisabled && !currentDisabled && updated.Status == StatusDisabled)) && (!merged.RequiresSignIn || merged.HasValidAccessToken(time.Now())) && (merged.RejectedAccessToken == "" || authAccessToken(merged) != merged.RejectedAccessToken) {
 			// Successful refresh clears previous auth error and restores active
+			clearTOSViolationMetadata(merged)
 			merged.Status = StatusActive
 			merged.Unavailable = false
 			merged.StatusMessage = ""
