@@ -3549,6 +3549,21 @@ func TestResponsesWebsocketErrorPayloadValidatesTimingFields(t *testing.T) {
 	}
 }
 
+func TestResponsesWebsocketOverloadCloseReasonRedactsSecrets(t *testing.T) {
+	const secret = "overload-close-secret-777"
+	errMsg := &interfaces.ErrorMessage{
+		StatusCode: http.StatusServiceUnavailable,
+		Error:      errors.New(`{"body":{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"overloaded api_key=` + secret + `"}}}`),
+	}
+	reason := responsesWebsocketOverloadCloseReason(errMsg, nil)
+	if strings.Contains(reason, secret) {
+		t.Fatalf("overload close reason leaked secret: %s", reason)
+	}
+	if !strings.Contains(reason, "[REDACTED]") {
+		t.Fatalf("overload close reason was not redacted: %q", reason)
+	}
+}
+
 // TestResponsesWebsocketTerminalErrorUnknownFieldNotEchoed drives a valid
 // in-band error frame that carries an unknown secret field through
 // forwardResponsesWebsocket. The raw frame bytes/fields must never be echoed;

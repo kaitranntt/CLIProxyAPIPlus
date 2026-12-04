@@ -171,6 +171,7 @@ var reviewedInPlaceByteWrites = map[string]reviewedInPlaceByteWrite{
 	"internal/pluginstore/auth.go":                                  {1, "zeroes a locally built credential buffer after base64 encoding copied it out"},
 	"internal/runtime/executor/devin_protobuf.go":                   {1, "copies a protobuf payload into a freshly allocated Connect frame"},
 	"internal/auth/cursor/proto/connect.go":                         {1, "copies a protobuf payload into a freshly allocated Connect frame"},
+	"sdk/cliproxy/auth/conductor_home.go":                           {1, "shifts creditsCandidateEntry structs inside a local slice to prioritize the session-bound auth; no byte of any JSON payload is rewritten"},
 	"sdk/cliproxy/auth/selector_weighted.go":                        {2, "shifts weightedPoolMember bookkeeping structs when inserting or removing members; no byte of any JSON payload is rewritten"},
 }
 
