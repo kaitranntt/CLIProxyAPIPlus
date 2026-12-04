@@ -69,7 +69,9 @@ func (h *OpenAIAPIHandler) Models() []map[string]any {
 func (h *OpenAIAPIHandler) OpenAIModels(c *gin.Context) {
 	if _, ok := c.Request.URL.Query()["client_version"]; ok {
 		clientVersion := c.Query("client_version")
-		body, errMarshal := codexmodels.MarshalCompact(h.codexClientModelsResponse(clientVersion))
+		catalog := h.codexClientModelsResponse(clientVersion)
+		h.ApplyDecisionsModelCapabilities(c, catalog, nil)
+		body, errMarshal := codexmodels.MarshalCompact(catalog)
 		if errMarshal != nil {
 			c.JSON(http.StatusInternalServerError, handlers.ErrorResponse{
 				Error: handlers.ErrorDetail{
@@ -1244,6 +1246,16 @@ func sanitizeOpenAIStreamJSON(text string, status int) string {
 			}
 			safe, _ = ojson.SetBytes(safe, "error."+field, truncateOpenAIStreamErrorText(redactOpenAIStreamErrorText(value.String()), limit))
 			copied = true
+		}
+		for _, field := range []string{"resets_at", "resets_in_seconds", "reset_seconds"} {
+			value := errorNode.Get(field)
+			if !value.Exists() || value.Type != ojson.Number {
+				continue
+			}
+			if secs := value.Int(); secs >= 0 {
+				safe, _ = ojson.SetBytes(safe, "error."+field, secs)
+				copied = true
+			}
 		}
 		if copied {
 			return string(safe)

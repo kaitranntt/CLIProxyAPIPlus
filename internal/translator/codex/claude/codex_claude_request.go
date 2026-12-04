@@ -677,7 +677,10 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, stream, 
 	// OpenAI documents reasoning summaries as explicit opt-in output. Leave
 	// reasoning.summary to the source request's canonical summary intent instead
 	// of coupling it to reasoning effort.
-	serviceTier := normalizeCodexServiceTier(rootResult.Get("service_tier"))
+	serviceTier := translatorcommon.NormalizeResponsesServiceTier(rootResult.Get("service_tier"))
+	if codex {
+		serviceTier = translatorcommon.NormalizeCodexServiceTier(rootResult.Get("service_tier"))
+	}
 	if speed := rootResult.Get("speed"); speed.Type == ojson.String && speed.String() == "fast" {
 		serviceTier = "priority"
 	}
@@ -734,22 +737,6 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, stream, 
 func codexClaudeTargetAcceptsGrokSignature(modelName string) bool {
 	baseModel := strings.ToLower(strings.TrimSpace(thinking.ParseSuffix(modelName).ModelName))
 	return strings.Contains(baseModel, "grok")
-}
-
-// normalizeCodexServiceTier maps a requested service_tier to the value Codex
-// accepts. "fast" and "priority" (case-insensitive, trimmed) both resolve to
-// "priority"; any other value yields an empty string so the field is omitted.
-func normalizeCodexServiceTier(result ojson.Result) string {
-	if !result.Exists() || result.Type != ojson.String {
-		return ""
-	}
-
-	switch strings.ToLower(strings.TrimSpace(result.String())) {
-	case "fast", "priority":
-		return "priority"
-	default:
-		return ""
-	}
 }
 
 // shortenCodexCallIDIfNeeded keeps Claude tool IDs within the OpenAI Responses

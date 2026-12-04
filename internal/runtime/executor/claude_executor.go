@@ -36,6 +36,7 @@ type ClaudeExecutor struct {
 	upstreamModelNormalizer func(string) string
 	cacheControlDisabled    bool
 	oauthProfileFetcher     claudeOAuthProfileFetcher
+	oauthTokenRefresher     claudeOAuthTokenRefresher
 	// oauthToolAliases is shared by every ForAPIKey copy of this executor;
 	// constructors allocate it so copies made per request reuse one store.
 	oauthToolAliases *claudeOAuthToolAliasStore
