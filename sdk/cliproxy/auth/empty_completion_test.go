@@ -2269,6 +2269,84 @@ func TestReadStreamBootstrapErrorHandling(t *testing.T) {
 			t.Fatal("closed = true, want false (started stream)")
 		}
 	})
+
+	t.Run("error following whitespace-only chunks propagates as failover error", func(t *testing.T) {
+		for _, ws := range []string{"   ", "\r", "\t \r\n "} {
+			ch := make(chan cliproxyexecutor.StreamChunk, 2)
+			ch <- cliproxyexecutor.StreamChunk{Payload: []byte(ws)}
+			ch <- cliproxyexecutor.StreamChunk{Err: errUpstream}
+			close(ch)
+
+			buffered, _, err := readStreamBootstrap(context.Background(), ch)
+			if !errors.Is(err, errUpstream) {
+				t.Fatalf("ws=%q: readStreamBootstrap error = %v, want %v", ws, err, errUpstream)
+			}
+			if len(buffered) != 0 {
+				t.Fatalf("ws=%q: len(buffered) = %d, want 0", ws, len(buffered))
+			}
+		}
+	})
+
+	t.Run("error following SSE keepalive comments propagates as failover error", func(t *testing.T) {
+		for _, keepalive := range []string{": ping", ": keepalive\n ", "event: ping"} {
+			ch := make(chan cliproxyexecutor.StreamChunk, 2)
+			ch <- cliproxyexecutor.StreamChunk{Payload: []byte(keepalive)}
+			ch <- cliproxyexecutor.StreamChunk{Err: errUpstream}
+			close(ch)
+
+			buffered, _, err := readStreamBootstrap(context.Background(), ch)
+			if !errors.Is(err, errUpstream) {
+				t.Fatalf("keepalive=%q: readStreamBootstrap error = %v, want %v", keepalive, err, errUpstream)
+			}
+			if len(buffered) != 0 {
+				t.Fatalf("keepalive=%q: len(buffered) = %d, want 0", keepalive, len(buffered))
+			}
+		}
+	})
+
+	t.Run("error following single-newline metadata-only SSE or JSON propagates as failover error", func(t *testing.T) {
+		cases := []string{
+			"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\"}}\n",
+			"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n",
+			"{\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n",
+		}
+		for _, payload := range cases {
+			ch := make(chan cliproxyexecutor.StreamChunk, 2)
+			ch <- cliproxyexecutor.StreamChunk{Payload: []byte(payload)}
+			ch <- cliproxyexecutor.StreamChunk{Err: errUpstream}
+			close(ch)
+
+			buffered, _, err := readStreamBootstrap(context.Background(), ch)
+			if !errors.Is(err, errUpstream) {
+				t.Fatalf("payload=%q: readStreamBootstrap error = %v, want %v", payload, err, errUpstream)
+			}
+			if len(buffered) != 0 {
+				t.Fatalf("payload=%q: len(buffered) = %d, want 0", payload, len(buffered))
+			}
+		}
+	})
+
+	t.Run("error following genuine partial truncated JSON hands off buffered fragment", func(t *testing.T) {
+		partial := []byte("event: response.completed\ndata: {\"type\":\"response.completed\",")
+		ch := make(chan cliproxyexecutor.StreamChunk, 2)
+		ch <- cliproxyexecutor.StreamChunk{Payload: partial}
+		ch <- cliproxyexecutor.StreamChunk{Err: errUpstream}
+		close(ch)
+
+		buffered, closed, err := readStreamBootstrap(context.Background(), ch)
+		if err != nil {
+			t.Fatalf("readStreamBootstrap error = %v, want nil handoff for partial fragment", err)
+		}
+		if closed {
+			t.Fatal("closed = true, want false")
+		}
+		if len(buffered) != 2 {
+			t.Fatalf("len(buffered) = %d, want 2 (partial payload + error)", len(buffered))
+		}
+		if !errors.Is(buffered[1].Err, errUpstream) {
+			t.Fatalf("buffered[1].Err = %v, want %v", buffered[1].Err, errUpstream)
+		}
+	})
 }
 
 func TestExecuteLegacyOpenAICompletionNotRotated(t *testing.T) {

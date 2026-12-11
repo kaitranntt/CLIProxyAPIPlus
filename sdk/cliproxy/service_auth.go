@@ -32,6 +32,7 @@ func newDefaultAuthManager() *sdkAuth.Manager {
 		sdkAuth.NewGitLabAuthenticator(),
 		sdkAuth.NewDevinAuthenticator(),
 		sdkAuth.NewMetaAuthenticator(),
+		sdkAuth.NewGoogleUltraAuthenticator(),
 	)
 }
 

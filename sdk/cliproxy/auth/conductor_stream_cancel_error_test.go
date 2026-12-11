@@ -380,3 +380,140 @@ func TestConductorStreamCancelRecordsPostCancelErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestExecuteStream_TerminalAuthErrorDoesNotRetryAcrossRetryRounds(t *testing.T) {
+	var calls int
+	manager, auth, model, _ := setupConductorStreamCancelTest(t, func(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+		calls++
+		ch := make(chan cliproxyexecutor.StreamChunk, 1)
+		ch <- cliproxyexecutor.StreamChunk{
+			Err: NewTerminalAuthError(&Error{
+				Code:       "auth_unavailable",
+				Message:    "no auth available",
+				HTTPStatus: http.StatusServiceUnavailable,
+			}, errors.New("token refresh failed with status 401")),
+		}
+		close(ch)
+		return &cliproxyexecutor.StreamResult{Chunks: ch}, nil
+	})
+	manager.SetRetryConfig(2, 0, 1)
+
+	_, errStream := manager.ExecuteStream(context.Background(), []string{auth.Provider}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+	if errStream == nil {
+		t.Fatal("ExecuteStream() error = nil, want terminal auth error")
+	}
+	if !IsTerminalAuthError(errStream) {
+		t.Fatalf("ExecuteStream() error = %v, want IsTerminalAuthError", errStream)
+	}
+	if calls != 1 {
+		t.Fatalf("executor calls = %d, want 1 (terminal auth error must not retry across rounds)", calls)
+	}
+}
+
+func TestExecuteStream_UnclassifiedUnauthorizedZeroBytesFailsOverToHealthySibling(t *testing.T) {
+	model := "unclassified-401-failover-" + uuid.NewString()
+	provider := "unclassified-401-provider-" + uuid.NewString()
+	manager := NewManager(nil, &FillFirstSelector{}, nil)
+	manager.SetRetryConfig(0, 0, 2)
+
+	authA := &Auth{ID: "auth-a-" + uuid.NewString(), Provider: provider, Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+	authB := &Auth{ID: "auth-b-" + uuid.NewString(), Provider: provider, Status: StatusActive, Attributes: map[string]string{"priority": "1"}}
+	for _, a := range []*Auth{authA, authB} {
+		if _, errReg := manager.Register(context.Background(), a); errReg != nil {
+			t.Fatalf("Register(%s) error = %v", a.ID, errReg)
+		}
+		registry.GetGlobalRegistry().RegisterClient(a.ID, provider, []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
+	}
+
+	var attempted []string
+	manager.RegisterExecutor(&customStreamMockExecutor{
+		identifier: provider,
+		streamFn: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+			attempted = append(attempted, auth.ID)
+			ch := make(chan cliproxyexecutor.StreamChunk, 1)
+			if auth.ID == authA.ID {
+				ch <- cliproxyexecutor.StreamChunk{
+					Err: &Error{
+						Code:       ErrorCodeUnclassifiedUnauthorized,
+						Message:    "unclassified unauthorized body",
+						HTTPStatus: http.StatusUnauthorized,
+					},
+				}
+			} else {
+				ch <- cliproxyexecutor.StreamChunk{Payload: []byte(`data: {"choices":[{"delta":{"content":"ok-from-sibling"}}]}` + "\n\n")}
+			}
+			close(ch)
+			return &cliproxyexecutor.StreamResult{Chunks: ch}, nil
+		},
+	})
+
+	streamRes, errStream := manager.ExecuteStream(context.Background(), []string{provider}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+	if errStream != nil {
+		t.Fatalf("ExecuteStream() error = %v, want healthy sibling failover", errStream)
+	}
+	var gotPayload string
+	for chunk := range streamRes.Chunks {
+		if chunk.Err != nil {
+			t.Fatalf("unexpected chunk error = %v", chunk.Err)
+		}
+		gotPayload += string(chunk.Payload)
+	}
+	if gotPayload == "" {
+		t.Fatal("expected sibling payload, got empty")
+	}
+	if len(attempted) != 2 || attempted[0] != authA.ID || attempted[1] != authB.ID {
+		t.Fatalf("attempted = %v, want [%s %s]", attempted, authA.ID, authB.ID)
+	}
+}
+
+func TestWrapStreamResult_CanceledBufferedTailRecordsCancelableStreamError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	manager, auth, model, hook := setupConductorStreamCancelTest(t, nil)
+	buffered := []cliproxyexecutor.StreamChunk{
+		{Payload: []byte(`{"type":"response.output_text.delta","delta":"ok"}`)},
+		{Err: cancelStreamRequestScopedError{status: http.StatusTooManyRequests, message: "request-scoped buffered error"}},
+	}
+	remaining := make(chan cliproxyexecutor.StreamChunk)
+	close(remaining)
+
+	wrapped := manager.wrapStreamResultWithCancelAndAuthResolver(
+		ctx,
+		auth,
+		nil,
+		auth.Provider,
+		model,
+		model,
+		nil,
+		buffered,
+		remaining,
+		OAuthModelAliasResult{},
+		false,
+		cliproxyexecutor.Options{Stream: true},
+		manager.nextExecutionSeq(),
+		nil,
+		nil,
+	)
+
+	firstChunk, ok := <-wrapped.Chunks
+	if !ok || len(firstChunk.Payload) == 0 {
+		t.Fatalf("expected initial payload chunk, got ok=%v chunk=%+v", ok, firstChunk)
+	}
+	cancel()
+
+	var recorded Result
+	select {
+	case recorded = <-hook.notify:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnResult buffered tail failure recording")
+	}
+	assertChannelClosedPromptly(t, wrapped.Chunks, "wrapped.Chunks")
+	if recorded.Success || recorded.Error == nil {
+		t.Fatalf("OnResult = %+v, want failure with error", recorded)
+	}
+	if recorded.Error.HTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("OnResult Error.HTTPStatus = %d, want 429", recorded.Error.HTTPStatus)
+	}
+}
