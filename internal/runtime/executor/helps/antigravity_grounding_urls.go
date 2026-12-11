@@ -28,6 +28,7 @@ const (
 	antigravityGroundingURLCacheCapacity  = 1024
 	antigravityGroundingMaxConcurrency    = 4
 	antigravityGroundingDrainMaxBytes     = 4096
+	antigravityGroundingHeadCacheKey      = "head"
 )
 
 type antigravityGroundingURLCacheKey struct {
@@ -51,7 +52,7 @@ func isAntigravityVertexSearchRedirect(rawURL string) bool {
 		strings.HasPrefix(parsed.Path, "/grounding-api-redirect/")
 }
 
-func antigravityGroundingUserAgent(auth *cliproxyauth.Auth) string {
+func antigravityGroundingUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
 	var configured string
 	if auth != nil {
 		if auth.Attributes != nil {
@@ -62,6 +63,9 @@ func antigravityGroundingUserAgent(auth *cliproxyauth.Auth) string {
 				configured = strings.TrimSpace(rawUA)
 			}
 		}
+	}
+	if configured == "" && len(cfgs) > 0 && cfgs[0] != nil {
+		return misc.AntigravityUserAgentForPlatform(cfgs[0].Antigravity.UserAgentPlatform)
 	}
 	return misc.AntigravityRequestUserAgent(configured)
 }
@@ -109,7 +113,7 @@ func resolveAntigravityGroundingURLViaRewriteURI(ctx context.Context, cfg *confi
 	}
 	trimmedBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	trimmedToken := strings.TrimSpace(accessToken)
-	if trimmedBase == "" || trimmedToken == "" {
+	if trimmedBase == "" || trimmedToken == "" || cliproxyauth.IsAntigravityAICodeHost(trimmedBase) {
 		return rawURL
 	}
 	cacheKey := antigravityGroundingURLCacheKey{baseURL: trimmedBase, originalURI: rawURL}
@@ -118,7 +122,7 @@ func resolveAntigravityGroundingURLViaRewriteURI(ctx context.Context, cfg *confi
 	}
 	client, cleanup := newAntigravityGroundingHTTP11Client(ctx, cfg, auth)
 	defer cleanup()
-	resolved := resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx, client, trimmedBase, trimmedToken, antigravityGroundingUserAgent(auth), rawURL)
+	resolved := resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx, client, trimmedBase, trimmedToken, antigravityGroundingUserAgent(auth, cfg), rawURL)
 	if resolved != "" && resolved != rawURL {
 		antigravityGroundingURLCache.Set(cacheKey, resolved)
 	}
@@ -126,7 +130,7 @@ func resolveAntigravityGroundingURLViaRewriteURI(ctx context.Context, cfg *confi
 }
 
 func resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx context.Context, client *http.Client, trimmedBase, trimmedToken, userAgent, rawURL string) string {
-	if client == nil || !isAntigravityVertexSearchRedirect(rawURL) || trimmedBase == "" || trimmedToken == "" {
+	if client == nil || !isAntigravityVertexSearchRedirect(rawURL) || trimmedBase == "" || trimmedToken == "" || cliproxyauth.IsAntigravityAICodeHost(trimmedBase) {
 		return rawURL
 	}
 
@@ -186,14 +190,25 @@ func resolveAntigravityGroundingURL(ctx context.Context, cfg *config.Config, aut
 	if !isAntigravityVertexSearchRedirect(rawURL) {
 		return rawURL
 	}
+	cacheKey := antigravityGroundingURLCacheKey{
+		baseURL:     antigravityGroundingHeadCacheKey,
+		originalURI: rawURL,
+	}
+	if cached, ok := antigravityGroundingURLCache.Get(cacheKey); ok && cached != "" {
+		return cached
+	}
 	client := NewProxyAwareHTTPClient(ctx, cfg, auth, 0)
 	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
-	return resolveAntigravityGroundingURLWithClient(ctx, client, rawURL)
+	resolved := resolveAntigravityGroundingURLWithClient(ctx, client, antigravityGroundingUserAgent(auth, cfg), rawURL)
+	if resolved != "" && resolved != rawURL {
+		antigravityGroundingURLCache.Set(cacheKey, resolved)
+	}
+	return resolved
 }
 
-func resolveAntigravityGroundingURLWithClient(ctx context.Context, client *http.Client, rawURL string) string {
+func resolveAntigravityGroundingURLWithClient(ctx context.Context, client *http.Client, userAgent, rawURL string) string {
 	if client == nil || !isAntigravityVertexSearchRedirect(rawURL) {
 		return rawURL
 	}
@@ -201,6 +216,9 @@ func resolveAntigravityGroundingURLWithClient(ctx context.Context, client *http.
 	if errReq != nil {
 		log.WithError(errReq).Debug("antigravity grounding url: create redirect request failed")
 		return rawURL
+	}
+	if trimmedUA := strings.TrimSpace(userAgent); trimmedUA != "" {
+		req.Header.Set("User-Agent", trimmedUA)
 	}
 	resp, errDo := client.Do(req)
 	if errDo != nil {
@@ -234,7 +252,7 @@ func ResolveAntigravityGroundingURLs(ctx context.Context, cfg *config.Config, au
 }
 
 // ResolveAntigravityGroundingURLsWithToken replaces Vertex Search redirect URLs in grounding chunks using
-// authenticated POST /v1internal:rewriteUri when baseURL and accessToken are provided.
+// authenticated POST /v1internal:rewriteUri when a non-AICode baseURL and accessToken are provided.
 func ResolveAntigravityGroundingURLsWithToken(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, baseURL, accessToken string, payload []byte) []byte {
 	if len(payload) == 0 {
 		return payload
@@ -252,7 +270,7 @@ func ResolveAntigravityGroundingURLsDoc(ctx context.Context, cfg *config.Config,
 }
 
 // ResolveAntigravityGroundingURLsWithTokenDoc replaces Vertex Search redirect URLs in grounding chunks
-// in place on doc using authenticated POST /v1internal:rewriteUri when baseURL and accessToken are set.
+// in place on doc using authenticated POST /v1internal:rewriteUri when a non-AICode baseURL and accessToken are set.
 func ResolveAntigravityGroundingURLsWithTokenDoc(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, baseURL, accessToken string, doc *ojson.Doc) bool {
 	if doc == nil || doc.Len() == 0 {
 		return false
@@ -270,7 +288,11 @@ func ResolveAntigravityGroundingURLsWithTokenDoc(ctx context.Context, cfg *confi
 
 	trimmedBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	trimmedToken := strings.TrimSpace(accessToken)
-	useRewriteURI := trimmedBase != "" && trimmedToken != ""
+	useRewriteURI := trimmedBase != "" && trimmedToken != "" && !cliproxyauth.IsAntigravityAICodeHost(trimmedBase)
+	cacheBaseURL := antigravityGroundingHeadCacheKey
+	if useRewriteURI {
+		cacheBaseURL = trimmedBase
+	}
 
 	type groundingTarget struct {
 		index int
@@ -289,14 +311,12 @@ func ResolveAntigravityGroundingURLsWithTokenDoc(ctx context.Context, cfg *confi
 		if _, seen := resolved[uri]; seen {
 			continue
 		}
-		if useRewriteURI {
-			if cached, ok := antigravityGroundingURLCache.Get(antigravityGroundingURLCacheKey{
-				baseURL:     trimmedBase,
-				originalURI: uri,
-			}); ok && cached != "" {
-				resolved[uri] = cached
-				continue
-			}
+		if cached, ok := antigravityGroundingURLCache.Get(antigravityGroundingURLCacheKey{
+			baseURL:     cacheBaseURL,
+			originalURI: uri,
+		}); ok && cached != "" {
+			resolved[uri] = cached
+			continue
 		}
 		resolved[uri] = uri
 		uncached = append(uncached, uri)
@@ -307,13 +327,12 @@ func ResolveAntigravityGroundingURLsWithTokenDoc(ctx context.Context, cfg *confi
 
 	if len(uncached) > 0 {
 		var (
-			client    *http.Client
-			cleanup   func()
-			userAgent string
+			client  *http.Client
+			cleanup func()
 		)
+		userAgent := antigravityGroundingUserAgent(auth, cfg)
 		if useRewriteURI {
 			client, cleanup = newAntigravityGroundingHTTP11Client(ctx, cfg, auth)
-			userAgent = antigravityGroundingUserAgent(auth)
 		} else {
 			client = NewProxyAwareHTTPClient(ctx, cfg, auth, 0)
 			client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
@@ -327,7 +346,7 @@ func ResolveAntigravityGroundingURLsWithTokenDoc(ctx context.Context, cfg *confi
 			if useRewriteURI {
 				return resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx, client, trimmedBase, trimmedToken, userAgent, rawURI)
 			}
-			return resolveAntigravityGroundingURLWithClient(ctx, client, rawURI)
+			return resolveAntigravityGroundingURLWithClient(ctx, client, userAgent, rawURI)
 		}
 
 		results := make([]string, len(uncached))
@@ -356,9 +375,9 @@ func ResolveAntigravityGroundingURLsWithTokenDoc(ctx context.Context, cfg *confi
 		for idx, rawURI := range uncached {
 			resolvedURI := results[idx]
 			resolved[rawURI] = resolvedURI
-			if useRewriteURI && resolvedURI != "" && resolvedURI != rawURI {
+			if resolvedURI != "" && resolvedURI != rawURI {
 				antigravityGroundingURLCache.Set(antigravityGroundingURLCacheKey{
-					baseURL:     trimmedBase,
+					baseURL:     cacheBaseURL,
 					originalURI: rawURI,
 				}, resolvedURI)
 			}

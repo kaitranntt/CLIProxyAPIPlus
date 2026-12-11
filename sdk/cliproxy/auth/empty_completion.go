@@ -1132,7 +1132,17 @@ func (s *streamBootstrapState) observe(fragment []byte) bool {
 		if newline := bytes.IndexByte(s.pending, '\n'); newline >= 0 {
 			line := bytes.TrimSpace(s.pending[:newline])
 			s.pending = s.pending[newline+1:]
-			s.processLine(line)
+			if len(line) == 0 {
+				if len(s.dataLines) > 0 {
+					s.flushData()
+					if s.shouldForward() {
+						s.forward = true
+						return true
+					}
+				}
+				continue
+			}
+			s.processSingleLine(line)
 			if s.shouldForward() {
 				s.forward = true
 				return true
@@ -1144,6 +1154,7 @@ func (s *streamBootstrapState) observe(fragment []byte) bool {
 
 	trimmed := bytes.TrimSpace(s.pending)
 	if len(trimmed) == 0 {
+		s.pending = s.pending[:0]
 		return false
 	}
 
@@ -1197,6 +1208,41 @@ func (s *streamBootstrapState) isTerminalEmpty() bool {
 	return (s.sawDone || s.acc.geminiTerminal || s.acc.claudeTerminal) && s.acc.empty()
 }
 
+func (s *streamBootstrapState) hasPartialFragment() bool {
+	var dataLines [][]byte
+	if len(s.dataLines) > 0 {
+		dataLines = make([][]byte, 0, len(s.dataLines)+1)
+		dataLines = append(dataLines, s.dataLines...)
+	}
+	if trimmed := bytes.TrimSpace(s.pending); len(trimmed) > 0 {
+		switch {
+		case bytes.HasPrefix(trimmed, []byte("data:")):
+			if dp := parseSSEDataLine(trimmed); len(bytes.TrimSpace(dp)) > 0 {
+				dataLines = append(dataLines, dp)
+			}
+		case bytes.Equal(trimmed, []byte("data")), isSSEMetadataLine(trimmed):
+			// Pure SSE metadata/keepalive prefix without payload yet (e.g. ": ping", "event: message_start").
+		case !couldBeSSEPrefix(trimmed):
+			dataLines = append(dataLines, trimmed)
+		}
+	}
+	if len(dataLines) == 0 {
+		return false
+	}
+	joined := bytes.TrimSpace(bytes.Join(dataLines, []byte("\n")))
+	if len(joined) == 0 || bytes.Equal(joined, []byte("[DONE]")) {
+		return false
+	}
+	if classifyJSONBuffer(joined) == jsonBufIncomplete {
+		return true
+	}
+	accCopy := s.acc
+	if !accCopy.evalJSON(joined) {
+		return true
+	}
+	return accCopy.hasContent || accCopy.hasToolCalls || accCopy.blocked || (accCopy.sawUsage && accCopy.completionTokens > 0) || accCopy.sawUnknownData
+}
+
 func (s *streamBootstrapState) hasMeaningfulOutput() bool {
 	if s.forward {
 		return true
@@ -1205,7 +1251,10 @@ func (s *streamBootstrapState) hasMeaningfulOutput() bool {
 		return true
 	}
 	if !s.acc.recognized && !s.sawSSE && s.bytes > 0 {
-		return true
+		trimmed := bytes.TrimSpace(s.pending)
+		if len(trimmed) > 0 && !couldBeSSEPrefix(trimmed) && classifyJSONBuffer(trimmed) != jsonBufIncomplete {
+			return true
+		}
 	}
 	return false
 }

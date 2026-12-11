@@ -59,6 +59,9 @@ func (m *Manager) executeHome(ctx context.Context, providers []string, req clipr
 			return response, nil
 		}
 		if isTerminalRequestStopError(errExecute) {
+			if isAntigravityCredentialReplayError(errExecute) && (lastErr != nil || preferredUpstreamErr != nil) {
+				return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
+			}
 			return cliproxyexecutor.Response{}, errExecute
 		}
 		upstreamAttempted := hasUpstreamExecutionAttempt(errExecute)
@@ -108,8 +111,8 @@ func (m *Manager) executeHome(ctx context.Context, providers []string, req clipr
 		if retryRoundPending {
 			if wait, okWait := pendingHomeRetryRoundDelay(errExecute, maxWait, &homeRetryLimit, pinnedAuthIDFromMetadata(opts.Metadata) == ""); okWait && m.homeRetryAllowed(attempt-1, homeRetryLimit) {
 				if retryRoundWaited {
-					if preferredUpstreamErr != nil && isHomeRetryRoundExhausted(errExecute) {
-						errExecute = preferredExecutionAttemptError(errExecute, preferredUpstreamErr)
+					if priorErr := preferredExecutionAttemptError(lastErr, preferredUpstreamErr); priorErr != nil && (isHomeRetryRoundExhausted(errExecute) || (!upstreamAttempted && committedAntigravityCredentialID(ctx) != "")) {
+						errExecute = preferredExecutionAttemptError(errExecute, priorErr)
 					}
 					return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExecute)
 				}
@@ -137,13 +140,16 @@ func (m *Manager) executeHome(ctx context.Context, providers []string, req clipr
 			if lastErr != nil || preferredUpstreamErr != nil {
 				return cliproxyexecutor.Response{}, preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
 			}
-			return cliproxyexecutor.Response{}, errExecute
+			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExecute)
 		}
-		lastErr = keepPreferredCandidateError(lastErr, errExecute)
+		priorErr := preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
+		if !(lastErr != nil && !upstreamAttempted && committedAntigravityCredentialID(ctx) != "" && !errors.Is(errExecute, context.Canceled) && !errors.Is(errExecute, context.DeadlineExceeded)) {
+			lastErr = keepPreferredCandidateError(lastErr, errExecute)
+		}
 		wait, shouldRetry := m.shouldRetryAfterErrorWithHomeRetryLimit(ctx, opts, errExecute, attempt, providers, retryModel, maxWait, homeRetryLimit, defaultRequestRetry)
 		if !shouldRetry {
-			if preferredUpstreamErr != nil && isHomeRetryRoundExhausted(errExecute) {
-				errExecute = preferredExecutionAttemptError(errExecute, preferredUpstreamErr)
+			if priorErr != nil && (isHomeRetryRoundExhausted(errExecute) || (!upstreamAttempted && committedAntigravityCredentialID(ctx) != "")) {
+				errExecute = preferredExecutionAttemptError(errExecute, priorErr)
 			}
 			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExecute)
 		}
@@ -258,6 +264,17 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			return cliproxyexecutor.Response{}, wrapRouteExhaustion(repeatedHomeAuthError(), tracker)
 		}
 		tried[auth.ID] = struct{}{}
+		if eligibility := authSelectionEligibilityForRequest(ctx, opts); eligibility.disallowsForImageGeneration(auth) {
+			if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, selection, "image_generation_disabled"); errEnd != nil {
+				return cliproxyexecutor.Response{}, errEnd
+			}
+			lastErr = keepPreferredCandidateError(lastErr, &Error{
+				Code:       ErrorCodeImageGenerationDisabled,
+				Message:    "image generation is disabled for this credential",
+				HTTPStatus: http.StatusNotFound,
+			})
+			continue
+		}
 		entry := logEntryWithRequestID(ctx)
 		debugLogAuthSelection(entry, auth, selection.Provider, routeModel)
 		if errRuntimeAuth := m.bindHomeSelectionRuntimeAuth(ctx, opts, selection); errRuntimeAuth != nil {
@@ -302,10 +319,18 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			roundTiming.Observe(noModelsErr)
 			continue
 		}
-		crossAccountFailover := selection.crossAccount || isCrossAccountFailoverAttempt(pickOpts.Metadata, attempted, nil, requestAttemptedAuthsFromContext(ctx), auth.ID)
+		priorAttempted := requestAttemptedAuthsFromContext(ctx)
+		crossAccountFailover := selection.crossAccount ||
+			isCrossAccountFailoverAttempt(pickOpts.Metadata, attempted, nil, priorAttempted, auth.ID) ||
+			(canonicalSchedulingProvider(selection.Provider) == "antigravity" && priorAttempted != nil && priorAttempted.hasSignedRequestMaterial() && priorAttempted.hasDispatchedOtherThan(auth.ID))
 		if crossAccountFailover {
 			opts.Metadata = setCrossAccountFailoverMetadata(opts.Metadata)
 		}
+		var scrubExec ProviderExecutor
+		if strings.TrimSpace(selection.ExecutorPlugin) == "" {
+			scrubExec = selection.Executor
+		}
+		recordRequestDispatchedAuth(ctx, selection.Provider, scrubExec, auth.ID)
 		preparedAuth, errPrepare := m.prepareHomeRequestAuth(execCtx, selection, models[0])
 		if errPrepare != nil {
 			errPrepare = markUpstreamExecutionAttemptFromContext(execCtx, errPrepare)
@@ -313,6 +338,18 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				releaseAttempt()
 				selection.End("attempt_canceled")
 				return cliproxyexecutor.Response{}, errCtx
+			}
+			if isAntigravityCredentialReplayError(errPrepare) {
+				releaseAttempt()
+				selection.End("request_stopped")
+				if lastErr != nil || upstreamErr != nil {
+					preferredErr := preferredExecutionAttemptError(lastErr, upstreamErr)
+					if isCredentialTerminatedError(preferredErr) {
+						return cliproxyexecutor.Response{}, preferredErr
+					}
+					return cliproxyexecutor.Response{}, markHomeRetryRoundExhausted(preferredErr, roundTiming.RetryAfter(), false)
+				}
+				return cliproxyexecutor.Response{}, errPrepare
 			}
 			stateModel := m.selectionModelKeyForAuth(auth, routeModel)
 			if selection.ExecutorPlugin != "" {
@@ -466,6 +503,9 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				preparedAuth = currentAuth
 			}
 			errExecute = markUpstreamExecutionAttemptFromContext(execCtx, errExecute)
+			if errIntercept == nil && !executorReportsAntigravityBusinessAttempt(executor) && (errExecute == nil || hasUpstreamExecutionAttempt(errExecute)) {
+				recordRequestExecutedAuth(ctx, attemptedAuthID)
+			}
 			durationHomeExec := time.Since(startHomeExec)
 			if errCtx := execCtx.Err(); errCtx != nil {
 				releaseAttempt()

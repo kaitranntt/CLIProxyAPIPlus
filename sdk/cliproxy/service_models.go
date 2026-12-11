@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/googleultra"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/modelconfig"
@@ -84,6 +85,9 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		if value := strings.TrimSpace(a.Attributes["excluded_models"]); value != "" {
 			excluded = strings.Split(value, ",")
 		}
+	}
+	if provider == constant.GoogleUltra && !googleultra.IsConfigured(cfg) {
+		return s.unregisterModelsForAuthFenced(a, fence)
 	}
 	if handled, published := s.tryRegisterPluginModelsForAuthWithConfigFenced(ctx, cfg, a, fence, provider, authKind, excluded); handled {
 		return published
@@ -232,6 +236,8 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 				applyModelNamespace(model, provider, model.ID, model.ID)
 			}
 		}
+	case constant.GoogleUltra:
+		models = registry.GetGoogleUltraModels()
 	case "meta":
 		models = registry.GetMetaModels()
 		if entry := resolveConfigMetaKeyForConfig(cfg, a); entry != nil {
@@ -826,8 +832,9 @@ func (s *Service) copilotPublicPluginModels(auth *coreauth.Auth, models []*Model
 		if nativeID == "" || nativeID == "auto" || copilot.ModelTier(copilot.ModelPrefix+nativeID) != "" {
 			continue
 		}
-		if _, available := catalog.Route(nativeID); pluginExecutes || available {
+		if route, available := catalog.Route(nativeID); pluginExecutes || available {
 			clone := *model
+			clone.SupportsDecisions = available && route.Info.SupportsDecisions
 			setCopilotModelDisplayName(&clone, nativeID)
 			applyModelNamespace(&clone, "copilot", nativeID, routeID)
 			out = append(out, &clone)
@@ -1088,7 +1095,8 @@ func buildConfigModels[T modelEntry](models []T, ownedBy, modelType, metadataCha
 		if resolved := modelconfig.ResolveModelInfo(name, modelType, model.GetThinking()); resolved.Thinking != nil {
 			info.Thinking = resolved.Thinking
 		}
-		if staticInfo := registry.LookupStaticModelInfoByChannel(name, metadataChannel); staticInfo != nil && staticInfo.NativeCapabilities != nil {
+		if staticInfo := registry.LookupStaticModelInfoByChannel(name, metadataChannel); staticInfo != nil {
+			info.SupportsDecisions = staticInfo.SupportsDecisions
 			info.NativeCapabilities = cloneModelInfoForCatalogRoute(staticInfo).NativeCapabilities
 		}
 		out = append(out, info)
