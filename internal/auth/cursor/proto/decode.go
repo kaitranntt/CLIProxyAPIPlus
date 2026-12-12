@@ -6,6 +6,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 )
 
 // ServerMessageType identifies the kind of decoded server message.
@@ -37,11 +38,14 @@ const (
 	ServerMsgTokenDelta                            // Token usage delta
 	ServerMsgCheckpoint                            // Conversation checkpoint update
 	ServerMsgExecMcpState                          // Server requests the current MCP catalog
+	ServerMsgWebSearchQuery                        // Native web search approval
 )
 
 // DecodedServerMessage holds parsed data from an AgentServerMessage.
 type DecodedServerMessage struct {
 	Type ServerMessageType
+
+	QueryID uint32
 
 	// For text/thinking deltas
 	Text string
@@ -81,7 +85,7 @@ type DecodedServerMessage struct {
 // server request that must receive an inline client reply.
 func isReplyRequiredType(t ServerMessageType) bool {
 	switch t {
-	case ServerMsgKvGetBlob, ServerMsgKvSetBlob,
+	case ServerMsgKvGetBlob, ServerMsgKvSetBlob, ServerMsgWebSearchQuery,
 		ServerMsgExecRequestCtx, ServerMsgExecMcpArgs, ServerMsgExecMcpState,
 		ServerMsgExecShellArgs, ServerMsgExecReadArgs, ServerMsgExecWriteArgs,
 		ServerMsgExecDeleteArgs, ServerMsgExecLsArgs, ServerMsgExecGrepArgs,
@@ -126,6 +130,20 @@ func DecodeAgentServerMessage(data []byte) (*DecodedServerMessage, error) {
 				} else {
 					log.Debugf("DecodeAgentServerMessage: calling decodeInteractionUpdate")
 					decodeInteractionUpdate(val, msg)
+				}
+			case ASM_InteractionQuery:
+				query := newMsg("InteractionQuery")
+				if err := proto.Unmarshal(val, query); err != nil {
+					return msg, fmt.Errorf("invalid interaction query: %w", err)
+				}
+				// Newer query variants may be unknown to the embedded descriptor.
+				if len(query.GetUnknown()) != 0 || !query.Has(field(query, "web_search_request_query")) {
+					continue
+				}
+				search := query.Get(field(query, "web_search_request_query")).Message()
+				if search.Has(search.Descriptor().Fields().ByName("args")) {
+					msg.Type = ServerMsgWebSearchQuery
+					msg.QueryID = uint32(query.Get(field(query, "id")).Uint())
 				}
 			case ASM_ExecServerMessage:
 				log.Debugf("DecodeAgentServerMessage: calling decodeExecServerMessage")

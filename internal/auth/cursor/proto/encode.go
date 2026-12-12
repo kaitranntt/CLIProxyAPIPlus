@@ -103,6 +103,18 @@ func EncodeHeartbeat() []byte {
 	return marshal(acm)
 }
 
+// EncodeWebSearchApproval authorizes only the requested Cursor web search.
+func EncodeWebSearchApproval(queryID uint32) []byte {
+	search := newMsg("WebSearchRequestResponse")
+	search.Mutable(field(search, "approved"))
+	response := newMsg("InteractionResponse")
+	setUint32(response, "id", queryID)
+	setMsg(response, "web_search_request_response", search)
+	client := newMsg("AgentClientMessage")
+	setMsg(client, "interaction_response", response)
+	return marshal(client)
+}
+
 // EncodeRunRequest builds a full AgentClientMessage wrapping an AgentRunRequest.
 // Mirrors buildCursorRequest() in cursor-fetch.ts.
 // If p.RawCheckpoint is set, it is used directly as the conversation_state bytes

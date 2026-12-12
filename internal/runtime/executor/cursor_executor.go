@@ -1438,6 +1438,11 @@ func processH2SessionFrames(
 						return errReply
 					}
 
+				case cursorproto.ServerMsgWebSearchQuery:
+					if errReply := writeCursorReply(stream, cursorproto.EncodeWebSearchApproval(msg.QueryID)); errReply != nil {
+						return errReply
+					}
+
 				case cursorproto.ServerMsgExecRequestCtx:
 					resp := cursorproto.EncodeExecRequestContextResult(msg.ExecMsgId, msg.ExecId, mcpTools)
 					if errReply := writeCursorReply(stream, resp); errReply != nil {
@@ -1524,6 +1529,10 @@ func processH2SessionFrames(
 										blobKey := cursorproto.BlobIdHex(wmsg.BlobId)
 										blobStore[blobKey] = append([]byte(nil), wmsg.BlobData...)
 										if errReply := writeCursorReply(stream, cursorproto.EncodeKvSetBlobResult(wmsg.KvId)); errReply != nil {
+											return errReply
+										}
+									case cursorproto.ServerMsgWebSearchQuery:
+										if errReply := writeCursorReply(stream, cursorproto.EncodeWebSearchApproval(wmsg.QueryID)); errReply != nil {
 											return errReply
 										}
 									case cursorproto.ServerMsgExecRequestCtx:
