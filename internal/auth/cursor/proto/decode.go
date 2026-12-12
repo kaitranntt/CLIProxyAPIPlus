@@ -39,6 +39,8 @@ const (
 	ServerMsgCheckpoint                            // Conversation checkpoint update
 	ServerMsgExecMcpState                          // Server requests the current MCP catalog
 	ServerMsgWebSearchQuery                        // Native web search approval
+	ServerMsgExecRedactedRead
+	ServerMsgExecMiniSweAgentBash
 )
 
 // DecodedServerMessage holds parsed data from an AgentServerMessage.
@@ -87,6 +89,7 @@ func isReplyRequiredType(t ServerMessageType) bool {
 	switch t {
 	case ServerMsgKvGetBlob, ServerMsgKvSetBlob, ServerMsgWebSearchQuery,
 		ServerMsgExecRequestCtx, ServerMsgExecMcpArgs, ServerMsgExecMcpState,
+		ServerMsgExecRedactedRead, ServerMsgExecMiniSweAgentBash,
 		ServerMsgExecShellArgs, ServerMsgExecReadArgs, ServerMsgExecWriteArgs,
 		ServerMsgExecDeleteArgs, ServerMsgExecLsArgs, ServerMsgExecGrepArgs,
 		ServerMsgExecFetchArgs, ServerMsgExecDiagnostics, ServerMsgExecShellStream,
@@ -367,8 +370,14 @@ func decodeExecServerMessage(data []byte, msg *DecodedServerMessage) {
 			case ESM_ShellStreamArgs:
 				msg.Type = ServerMsgExecShellStream
 				decodeShellArgs(val, msg)
+			case ESM_MiniSweAgentBashArgs:
+				msg.Type = ServerMsgExecMiniSweAgentBash
+				decodeShellArgs(val, msg)
 			case ESM_ReadArgs:
 				msg.Type = ServerMsgExecReadArgs
+				msg.Path = decodeStringField(val, RA_Path)
+			case ESM_RedactedReadArgs:
+				msg.Type = ServerMsgExecRedactedRead
 				msg.Path = decodeStringField(val, RA_Path)
 			case ESM_WriteArgs:
 				msg.Type = ServerMsgExecWriteArgs

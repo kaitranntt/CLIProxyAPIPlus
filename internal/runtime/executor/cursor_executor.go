@@ -1333,7 +1333,34 @@ func processH2SessionFrames(
 	onCheckpoint func(data []byte), // called when server sends conversation_checkpoint_update
 ) error {
 	var buf bytes.Buffer
-	rejectReason := "Tool not available in this environment. Use the MCP tools provided instead."
+	// Cursor can issue the same requests while a client MCP call is pending.
+	handleServerRequest := func(msg *cursorproto.DecodedServerMessage) error {
+		var reply []byte
+		switch msg.Type {
+		case cursorproto.ServerMsgCheckpoint:
+			if onCheckpoint != nil && len(msg.CheckpointData) > 0 {
+				onCheckpoint(msg.CheckpointData)
+			}
+		case cursorproto.ServerMsgKvGetBlob:
+			reply = cursorproto.EncodeKvGetBlobResult(msg.KvId, blobStore[cursorproto.BlobIdHex(msg.BlobId)])
+		case cursorproto.ServerMsgKvSetBlob:
+			blobStore[cursorproto.BlobIdHex(msg.BlobId)] = append([]byte(nil), msg.BlobData...)
+			reply = cursorproto.EncodeKvSetBlobResult(msg.KvId)
+		case cursorproto.ServerMsgWebSearchQuery:
+			reply = cursorproto.EncodeWebSearchApproval(msg.QueryID)
+		case cursorproto.ServerMsgExecRequestCtx:
+			reply = cursorproto.EncodeExecRequestContextResult(msg.ExecMsgId, msg.ExecId, mcpTools)
+		case cursorproto.ServerMsgExecMcpState:
+			reply = cursorproto.EncodeExecMcpStateResult(msg.ExecMsgId, msg.ExecId, msg.McpServerIDs, mcpTools)
+		default:
+			reply = cursorproto.EncodeNativeToolReply(msg)
+		}
+		if reply == nil {
+			return nil
+		}
+		return writeCursorReply(stream, reply)
+	}
+
 	log.Debugf("cursor: processH2SessionFrames started for streamID=%s, waiting for data...", stream.ID())
 	idleTimer := time.NewTimer(cursorFrameIdleTimeout)
 	defer idleTimer.Stop()
@@ -1410,50 +1437,11 @@ func processH2SessionFrames(
 					// Server heartbeat, ignore silently
 					continue
 
-				case cursorproto.ServerMsgCheckpoint:
-					if onCheckpoint != nil && len(msg.CheckpointData) > 0 {
-						onCheckpoint(msg.CheckpointData)
-					}
-					continue
-
 				case cursorproto.ServerMsgTokenDelta:
 					if tokenUsage != nil && msg.TokenDelta > 0 {
 						tokenUsage.addOutput(msg.TokenDelta)
 					}
 					continue
-
-				case cursorproto.ServerMsgKvGetBlob:
-					blobKey := cursorproto.BlobIdHex(msg.BlobId)
-					data := blobStore[blobKey]
-					resp := cursorproto.EncodeKvGetBlobResult(msg.KvId, data)
-					if errReply := writeCursorReply(stream, resp); errReply != nil {
-						return errReply
-					}
-
-				case cursorproto.ServerMsgKvSetBlob:
-					blobKey := cursorproto.BlobIdHex(msg.BlobId)
-					blobStore[blobKey] = append([]byte(nil), msg.BlobData...)
-					resp := cursorproto.EncodeKvSetBlobResult(msg.KvId)
-					if errReply := writeCursorReply(stream, resp); errReply != nil {
-						return errReply
-					}
-
-				case cursorproto.ServerMsgWebSearchQuery:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeWebSearchApproval(msg.QueryID)); errReply != nil {
-						return errReply
-					}
-
-				case cursorproto.ServerMsgExecRequestCtx:
-					resp := cursorproto.EncodeExecRequestContextResult(msg.ExecMsgId, msg.ExecId, mcpTools)
-					if errReply := writeCursorReply(stream, resp); errReply != nil {
-						return errReply
-					}
-
-				case cursorproto.ServerMsgExecMcpState:
-					resp := cursorproto.EncodeExecMcpStateResult(msg.ExecMsgId, msg.ExecId, msg.McpServerIDs, mcpTools)
-					if errReply := writeCursorReply(stream, resp); errReply != nil {
-						return errReply
-					}
 
 				case cursorproto.ServerMsgExecMcpArgs:
 					if onMcpExec != nil {
@@ -1484,6 +1472,21 @@ func processH2SessionFrames(
 						defer waitIdle.Stop()
 					waitLoop:
 						for {
+							// Another complete request may share the MCP call's HTTP/2 chunk.
+							if flags, payload, n, ok := cursorproto.ParseConnectFrame(buf.Bytes()); ok {
+								buf.Next(n)
+								if flags&cursorproto.ConnectEndStreamFlag != 0 {
+									continue
+								}
+								request, err := cursorproto.DecodeAgentServerMessage(payload)
+								if err != nil {
+									continue
+								}
+								if err := handleServerRequest(request); err != nil {
+									return err
+								}
+								continue
+							}
 							select {
 							case <-ctx.Done():
 								return ctx.Err()
@@ -1501,55 +1504,6 @@ func processH2SessionFrames(
 								}
 								waitIdle.Reset(cursorFrameIdleTimeout)
 								buf.Write(waitData)
-								for {
-									cb := buf.Bytes()
-									if len(cb) == 0 {
-										break
-									}
-									wf, wp, wc, wok := cursorproto.ParseConnectFrame(cb)
-									if !wok {
-										break
-									}
-									buf.Next(wc)
-									if wf&cursorproto.ConnectEndStreamFlag != 0 {
-										continue
-									}
-									wmsg, werr := cursorproto.DecodeAgentServerMessage(wp)
-									if werr != nil {
-										continue
-									}
-									switch wmsg.Type {
-									case cursorproto.ServerMsgKvGetBlob:
-										blobKey := cursorproto.BlobIdHex(wmsg.BlobId)
-										d := blobStore[blobKey]
-										if errReply := writeCursorReply(stream, cursorproto.EncodeKvGetBlobResult(wmsg.KvId, d)); errReply != nil {
-											return errReply
-										}
-									case cursorproto.ServerMsgKvSetBlob:
-										blobKey := cursorproto.BlobIdHex(wmsg.BlobId)
-										blobStore[blobKey] = append([]byte(nil), wmsg.BlobData...)
-										if errReply := writeCursorReply(stream, cursorproto.EncodeKvSetBlobResult(wmsg.KvId)); errReply != nil {
-											return errReply
-										}
-									case cursorproto.ServerMsgWebSearchQuery:
-										if errReply := writeCursorReply(stream, cursorproto.EncodeWebSearchApproval(wmsg.QueryID)); errReply != nil {
-											return errReply
-										}
-									case cursorproto.ServerMsgExecRequestCtx:
-										if errReply := writeCursorReply(stream, cursorproto.EncodeExecRequestContextResult(wmsg.ExecMsgId, wmsg.ExecId, mcpTools)); errReply != nil {
-											return errReply
-										}
-									case cursorproto.ServerMsgExecMcpState:
-										resp := cursorproto.EncodeExecMcpStateResult(wmsg.ExecMsgId, wmsg.ExecId, wmsg.McpServerIDs, mcpTools)
-										if errReply := writeCursorReply(stream, resp); errReply != nil {
-											return errReply
-										}
-									case cursorproto.ServerMsgCheckpoint:
-										if onCheckpoint != nil && len(wmsg.CheckpointData) > 0 {
-											onCheckpoint(wmsg.CheckpointData)
-										}
-									}
-								}
 							case <-stream.Done():
 								return stream.Err()
 							}
@@ -1569,45 +1523,9 @@ func processH2SessionFrames(
 						continue
 					}
 
-				case cursorproto.ServerMsgExecReadArgs:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeExecReadRejected(msg.ExecMsgId, msg.ExecId, msg.Path, rejectReason)); errReply != nil {
-						return errReply
-					}
-				case cursorproto.ServerMsgExecWriteArgs:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeExecWriteRejected(msg.ExecMsgId, msg.ExecId, msg.Path, rejectReason)); errReply != nil {
-						return errReply
-					}
-				case cursorproto.ServerMsgExecDeleteArgs:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeExecDeleteRejected(msg.ExecMsgId, msg.ExecId, msg.Path, rejectReason)); errReply != nil {
-						return errReply
-					}
-				case cursorproto.ServerMsgExecLsArgs:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeExecLsRejected(msg.ExecMsgId, msg.ExecId, msg.Path, rejectReason)); errReply != nil {
-						return errReply
-					}
-				case cursorproto.ServerMsgExecGrepArgs:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeExecGrepError(msg.ExecMsgId, msg.ExecId, rejectReason)); errReply != nil {
-						return errReply
-					}
-				case cursorproto.ServerMsgExecShellArgs, cursorproto.ServerMsgExecShellStream:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeExecShellRejected(msg.ExecMsgId, msg.ExecId, msg.Command, msg.WorkingDirectory, rejectReason)); errReply != nil {
-						return errReply
-					}
-				case cursorproto.ServerMsgExecBgShellSpawn:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeExecBackgroundShellSpawnRejected(msg.ExecMsgId, msg.ExecId, msg.Command, msg.WorkingDirectory, rejectReason)); errReply != nil {
-						return errReply
-					}
-				case cursorproto.ServerMsgExecFetchArgs:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeExecFetchError(msg.ExecMsgId, msg.ExecId, msg.Url, rejectReason)); errReply != nil {
-						return errReply
-					}
-				case cursorproto.ServerMsgExecDiagnostics:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeExecDiagnosticsResult(msg.ExecMsgId, msg.ExecId)); errReply != nil {
-						return errReply
-					}
-				case cursorproto.ServerMsgExecWriteShellStdin:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeExecWriteShellStdinError(msg.ExecMsgId, msg.ExecId, rejectReason)); errReply != nil {
-						return errReply
+				default:
+					if err := handleServerRequest(msg); err != nil {
+						return err
 					}
 				}
 			}

@@ -451,12 +451,21 @@ func EncodeExecRequestContextResult(execMsgId uint32, execId string, tools []Mcp
 	return encodeExecClientMsg(execMsgId, execId, "request_context_result", rcr)
 }
 
+func appendField(dst []byte, num protowire.Number, value []byte) []byte {
+	return protowire.AppendBytes(protowire.AppendTag(dst, num, protowire.BytesType), value)
+}
+
+// Some exec variants postdate the embedded descriptor but reuse existing result types.
+func encodeExecWireResult(execMsgId uint32, execId string, num protowire.Number, result []byte) []byte {
+	exec := protowire.AppendVarint(protowire.AppendTag(nil, ECM_Id, protowire.VarintType), uint64(execMsgId))
+	exec = appendField(exec, ECM_ExecId, []byte(execId))
+	exec = appendField(exec, num, result)
+	return appendField(nil, ACM_ExecClientMessage, exec)
+}
+
 // EncodeExecMcpStateResult reports only the proxy catalog. The embedded descriptor
 // predates exec field 36 and the JSON schema field on McpToolDefinition.
 func EncodeExecMcpStateResult(execMsgId uint32, execId string, serverIDs []string, tools []McpToolDef) []byte {
-	appendField := func(dst []byte, num protowire.Number, value []byte) []byte {
-		return protowire.AppendBytes(protowire.AppendTag(dst, num, protowire.BytesType), value)
-	}
 	var success []byte
 	if len(serverIDs) == 0 || slices.Contains(serverIDs, mcpProvider) {
 		server := appendField(nil, 1, []byte(mcpProvider))   // name
@@ -471,11 +480,7 @@ func EncodeExecMcpStateResult(execMsgId uint32, execId string, serverIDs []strin
 		server = appendField(server, 7, []byte("connected"))
 		success = appendField(nil, 1, server)
 	}
-	result := appendField(nil, 1, success)
-	exec := protowire.AppendVarint(protowire.AppendTag(nil, ECM_Id, protowire.VarintType), uint64(execMsgId))
-	exec = appendField(exec, ECM_ExecId, []byte(execId))
-	exec = appendField(exec, ECM_McpStateExecResult, result)
-	return appendField(nil, ACM_ExecClientMessage, exec)
+	return encodeExecWireResult(execMsgId, execId, ECM_McpStateExecResult, appendField(nil, 1, success))
 }
 
 // EncodeExecMcpResult responds with MCP tool result.
@@ -511,23 +516,56 @@ func EncodeExecMcpError(execMsgId uint32, execId string, errMsg string) []byte {
 
 // --- Rejection encoders (mirror handleExecMessage rejections) ---
 
-func EncodeExecReadRejected(execMsgId uint32, execId string, path, reason string) []byte {
-	rej := newMsg("ReadRejected")
-	setStr(rej, "path", path)
-	setStr(rej, "reason", reason)
-	result := newMsg("ReadResult")
-	setMsg(result, "rejected", rej)
-	return encodeExecClientMsg(execMsgId, execId, "read_result", result)
+// EncodeNativeToolReply declines local execution. Non-native messages have no reply here.
+func EncodeNativeToolReply(msg *DecodedServerMessage) []byte {
+	const reason = "Tool not available in this environment. Use the MCP tools provided instead."
+	id, execID := msg.ExecMsgId, msg.ExecId
+	switch msg.Type {
+	case ServerMsgExecShellArgs:
+		return encodeShellRejected(msg, reason, ECM_ShellResult, "ShellResult")
+	case ServerMsgExecShellStream:
+		return encodeShellRejected(msg, reason, ECM_ShellStream, "ShellStream")
+	case ServerMsgExecBgShellSpawn:
+		return encodeShellRejected(msg, reason, ECM_BackgroundShellSpawnRes, "BackgroundShellSpawnResult")
+	case ServerMsgExecMiniSweAgentBash:
+		return encodeShellRejected(msg, reason, ECM_MiniSweAgentBashResult, "ShellResult")
+	case ServerMsgExecWriteShellStdin:
+		return EncodeExecWriteShellStdinError(id, execID, reason)
+	case ServerMsgExecReadArgs, ServerMsgExecRedactedRead:
+		rej := newMsg("ReadRejected")
+		setStr(rej, "path", msg.Path)
+		setStr(rej, "reason", reason)
+		result := newMsg("ReadResult")
+		setMsg(result, "rejected", rej)
+		if msg.Type == ServerMsgExecRedactedRead {
+			return encodeExecWireResult(id, execID, ECM_RedactedReadResult, marshal(result))
+		}
+		return encodeExecClientMsg(id, execID, "read_result", result)
+	case ServerMsgExecWriteArgs:
+		return EncodeExecWriteRejected(id, execID, msg.Path, reason)
+	case ServerMsgExecDeleteArgs:
+		return EncodeExecDeleteRejected(id, execID, msg.Path, reason)
+	case ServerMsgExecLsArgs:
+		return EncodeExecLsRejected(id, execID, msg.Path, reason)
+	case ServerMsgExecGrepArgs:
+		return EncodeExecGrepError(id, execID, reason)
+	case ServerMsgExecFetchArgs:
+		return EncodeExecFetchError(id, execID, msg.Url, reason)
+	case ServerMsgExecDiagnostics:
+		return EncodeExecDiagnosticsResult(id, execID)
+	default:
+		return nil
+	}
 }
 
-func EncodeExecShellRejected(execMsgId uint32, execId string, command, workDir, reason string) []byte {
+func encodeShellRejected(msg *DecodedServerMessage, reason string, num protowire.Number, resultType string) []byte {
 	rej := newMsg("ShellRejected")
-	setStr(rej, "command", command)
-	setStr(rej, "working_directory", workDir)
+	setStr(rej, "command", msg.Command)
+	setStr(rej, "working_directory", msg.WorkingDirectory)
 	setStr(rej, "reason", reason)
-	result := newMsg("ShellResult")
+	result := newMsg(resultType)
 	setMsg(result, "rejected", rej)
-	return encodeExecClientMsg(execMsgId, execId, "shell_result", result)
+	return encodeExecWireResult(msg.ExecMsgId, msg.ExecId, num, marshal(result))
 }
 
 func EncodeExecWriteRejected(execMsgId uint32, execId string, path, reason string) []byte {
@@ -577,16 +615,6 @@ func EncodeExecFetchError(execMsgId uint32, execId string, url, errMsg string) [
 func EncodeExecDiagnosticsResult(execMsgId uint32, execId string) []byte {
 	result := newMsg("DiagnosticsResult")
 	return encodeExecClientMsg(execMsgId, execId, "diagnostics_result", result)
-}
-
-func EncodeExecBackgroundShellSpawnRejected(execMsgId uint32, execId string, command, workDir, reason string) []byte {
-	rej := newMsg("ShellRejected")
-	setStr(rej, "command", command)
-	setStr(rej, "working_directory", workDir)
-	setStr(rej, "reason", reason)
-	result := newMsg("BackgroundShellSpawnResult")
-	setMsg(result, "rejected", rej)
-	return encodeExecClientMsg(execMsgId, execId, "background_shell_spawn_result", result)
 }
 
 func EncodeExecWriteShellStdinError(execMsgId uint32, execId string, errMsg string) []byte {

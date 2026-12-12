@@ -186,7 +186,9 @@ const (
 	ESM_BackgroundShellSpawn = 16 // BackgroundShellSpawnArgs
 	ESM_FetchArgs            = 20 // FetchArgs
 	ESM_WriteShellStdinArgs  = 23 // WriteShellStdinArgs
+	ESM_RedactedReadArgs     = 29 // ReadArgs
 	ESM_McpStateExecArgs     = 36
+	ESM_MiniSweAgentBashArgs = 52 // ShellArgs
 )
 
 // ExecClientMessage
@@ -207,7 +209,9 @@ const (
 	ECM_BackgroundShellSpawnRes = 16
 	ECM_FetchResult             = 20
 	ECM_WriteShellStdinResult   = 23
+	ECM_RedactedReadResult      = 29
 	ECM_McpStateExecResult      = 36
+	ECM_MiniSweAgentBashResult  = 55
 )
 
 // McpArgs
