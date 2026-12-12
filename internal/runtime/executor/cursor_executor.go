@@ -101,6 +101,7 @@ type cursorSession struct {
 	resumeMu       sync.Mutex
 	resumeCtx      context.Context
 	resumed        chan struct{}
+	stopCancel     func() bool
 	conversationID string
 	owner          *cursorStateOwner
 }
@@ -642,6 +643,16 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	if len(parsed.ToolResults) > 0 && !coldToolContinuation {
 		e.mu.Lock()
 		session, hasSession := e.sessions[sessionKey]
+		if hasSession && session.authID == authID && session.stream == nil && session.resumeOutCh != nil {
+			// A wrong result must not consume the only copy of a terminal error.
+			if _, err := matchCursorResults(session.pending, parsed.ToolResults); err != nil {
+				e.mu.Unlock()
+				return nil, err
+			}
+			delete(e.sessions, sessionKey)
+			e.mu.Unlock()
+			return &cliproxyexecutor.StreamResult{Chunks: session.resumeOutCh}, nil
+		}
 		if hasSession {
 			delete(e.sessions, sessionKey)
 		}
@@ -658,13 +669,6 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		}
 		e.mu.Unlock()
 
-		if hasSession && session.authID == authID && session.stream == nil && session.resumeOutCh != nil {
-			// Only the buffered terminal response remains after an upstream failure.
-			if _, err := matchCursorResults(session.pending, parsed.ToolResults); err != nil {
-				return nil, err
-			}
-			return &cliproxyexecutor.StreamResult{Chunks: session.resumeOutCh}, nil
-		}
 		if hasSession && session.stream != nil && session.authID == authID {
 			log.Debugf("cursor: resuming session %s with %d tool results", sessionKey, len(parsed.ToolResults))
 			return e.resumeWithToolResults(ctx, sessionKey, session, parsed, from, to, req, originalPayload, payload, needsTranslate)
@@ -760,7 +764,8 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		stream.Close()
 		return nil, context.Canceled
 	}
-	go cursorH2Heartbeat(sessionCtx, stream)
+	heartbeatCtx, stopHeartbeat := context.WithCancel(sessionCtx)
+	go cursorH2Heartbeat(heartbeatCtx, stream)
 
 	chunks := make(chan cliproxyexecutor.StreamChunk, 64)
 	chatId := "chatcmpl-" + uuid.New().String()[:28]
@@ -778,6 +783,17 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 
 	currentOut := chunks
 	var currentSession *cursorSession
+	detachResume := func() {
+		if currentSession == nil {
+			return
+		}
+		currentSession.resumeMu.Lock()
+		if currentSession.stopCancel != nil {
+			currentSession.stopCancel()
+			currentSession.stopCancel = nil
+		}
+		currentSession.resumeMu.Unlock()
+	}
 	outputContext := func() (context.Context, <-chan struct{}) {
 		if currentSession == nil {
 			return ctx, nil
@@ -872,6 +888,7 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	workerOwnsState = true
 	go func() {
 		defer e.releaseConversationStream(conversationId, streamOwner)
+		defer detachResume()
 		thinkingActive := false
 		usage := &cursorTokenUsage{}
 		usage.setInputEstimate(len(payload))
@@ -906,6 +923,8 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				// Preserve ordering: all assistant text must reach the client
 				// before the tool-call boundary is emitted.
 				streamCoalescer.flush()
+				// Closing this HTTP turn must not cancel the next parked call.
+				detachResume()
 				thinkingActive = false
 				for index, exec := range batch {
 					toolCallJSON := fmt.Sprintf(`{"tool_calls":[{"index":%d,"id":%s,"type":"function","function":{"name":%s,"arguments":%s}}]}`,
@@ -965,6 +984,9 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				}
 			},
 		)
+		// Tear down the transport independently of a slow or parked reader.
+		stopHeartbeat()
+		stream.Close()
 		streamCoalescer.close()
 
 		// processH2SessionFrames returned — stream is done.
@@ -983,14 +1005,12 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				}
 				e.mu.Unlock()
 				sessionCancel()
-				stream.Close()
 				return
 			} else {
 				log.Warnf("cursor: stream error before data sent (auth=%s conv=%s): %v — signaling retry", authID, conversationId, streamErr)
 				streamErrCh <- streamErr
 				closeCurrentOutput()
 				sessionCancel()
-				stream.Close()
 				return
 			}
 		}
@@ -1020,7 +1040,6 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		// Close whatever output channel is still active
 		closeCurrentOutput()
 		sessionCancel()
-		stream.Close()
 	}()
 
 	// Wait for either the first chunk or a pre-response error.
@@ -1101,12 +1120,17 @@ func (e *CursorExecutor) resumeWithToolResults(
 	select {
 	case session.toolResultCh <- results:
 		session.resumeCtx = ctx
+		session.stopCancel = context.AfterFunc(ctx, session.cancel)
 		close(session.resumed)
 		session.resumeMu.Unlock()
 	case <-ctx.Done():
 		session.resumeMu.Unlock()
 		restoreSession()
 		return nil, ctx.Err()
+	default:
+		session.resumeMu.Unlock()
+		restoreSession()
+		return nil, fmt.Errorf("cursor: result handoff is not ready")
 	}
 
 	// Return the resumeOutCh for the new HTTP handler to read from
@@ -1127,7 +1151,7 @@ func restoreClaudeToolErrors(results []toolResultInfo, payload []byte) {
 				continue
 			}
 			if result := byID[part.Get("tool_use_id").String()]; result != nil {
-				result.IsError = part.Get("is_error").Bool()
+				result.IsError = part.Get("is_error").Type == ojson.True
 			}
 		}
 	}
@@ -1182,6 +1206,9 @@ func cursorH2Heartbeat(ctx context.Context, stream cursorStream) {
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-stream.Done():
+			stream.Close()
 			return
 		case <-ticker.C:
 			hb := cursorproto.EncodeHeartbeat()
@@ -1423,15 +1450,16 @@ func processH2SessionFrames(
 
 	// ToolRequestsListed can precede or follow execution frames. Its count
 	// includes native tools handled here rather than forwarded to the client.
-	var listed, native int64
-	var awaitingNewBatch bool
+	var listed, native, dispatched int64
 	var collecting []pendingMcpExec
 	var pending [][]pendingMcpExec
 	var results <-chan []toolResultInfo
 	// A cold continuation ends the upstream stream after its first batch.
 	flushBatch := func() (endStream bool) {
-		if listed == 0 && len(collecting) > 0 && mcp.parallel {
-			awaitingNewBatch = true
+		if listed == 0 && mcp.parallel {
+			dispatched += native + int64(len(collecting))
+		} else {
+			dispatched = 0
 		}
 		listed, native = 0, 0
 		if len(collecting) == 0 {
@@ -1472,6 +1500,11 @@ func processH2SessionFrames(
 		case batch, ok := <-results:
 			if !ok {
 				return nil
+			}
+			select {
+			case <-stream.Done():
+				return finishStream()
+			default:
 			}
 			if len(batch) != len(pending[0]) {
 				return fmt.Errorf("cursor: incomplete MCP result batch")
@@ -1535,10 +1568,12 @@ func processH2SessionFrames(
 					log.Debugf("cursor: decoded server message type=%d", msg.Type)
 					switch msg.Type {
 					case cursorproto.ServerMsgTextDelta:
+						dispatched = 0
 						if msg.Text != "" && onText != nil {
 							onText(msg.Text, false)
 						}
 					case cursorproto.ServerMsgThinkingDelta:
+						dispatched = 0
 						if msg.Text != "" && onText != nil {
 							onText(msg.Text, true)
 						}
@@ -1564,18 +1599,22 @@ func processH2SessionFrames(
 						continue
 
 					case cursorproto.ServerMsgToolRequestsListed:
-						if !mcp.parallel || awaitingNewBatch {
-							awaitingNewBatch = false
+						if !mcp.parallel {
 							continue
 						}
 						listed = msg.ToolRequestCount
+						// A trailing list includes calls sent before a fallback
+						// heartbeat, even if the client has already answered them.
+						seen := native + int64(len(collecting))
+						if dispatched > 0 && listed == dispatched+seen {
+							listed -= dispatched
+						}
+						dispatched = 0
 					case cursorproto.ServerMsgToolBatchStarted:
-						awaitingNewBatch = false
+						dispatched = 0
 					case cursorproto.ServerMsgNativeToolStarted:
-						awaitingNewBatch = false
 						native++
 					case cursorproto.ServerMsgExecMcpArgs:
-						awaitingNewBatch = false
 						if endStream {
 							continue
 						}

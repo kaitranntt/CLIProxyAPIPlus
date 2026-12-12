@@ -243,7 +243,7 @@ func decodeInteractionUpdate(data []byte, msg *DecodedServerMessage) {
 				// turn_ended - critical: model finished generating
 				msg.Type = ServerMsgTurnEnded
 				log.Debugf("decodeInteractionUpdate: TurnEndedUpdate - stream should end")
-			case 7, 16: // partial_tool_call or step_started
+			case 16: // step_started; partial_tool_call can belong to the current batch
 				msg.Type = ServerMsgToolBatchStarted
 			case 17:
 				msg.Type = ServerMsgStepCompleted
