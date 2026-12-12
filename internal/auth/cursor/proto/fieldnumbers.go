@@ -286,11 +286,10 @@ const (
 // WriteShellStdinError: error=1
 
 // ReadResult oneof: success=1, error=2, rejected=3
-// ShellResult oneof: success=1 (+ various), rejected=?
 // The TS code uses specific result field numbers from the oneof:
 const (
 	RR_Rejected   = 3 // ReadResult.rejected
-	SR_Rejected   = 5 // ShellResult.rejected (from TS: ShellResult has success/various/rejected)
+	SR_Rejected   = 4 // ShellResult.rejected
 	WR_Rejected   = 5 // WriteResult.rejected
 	DR_Rejected   = 3 // DeleteResult.rejected
 	LR_Rejected   = 3 // LsResult.rejected

@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"errors"
 	"testing"
 
 	cursorproto "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/cursor/proto"
@@ -45,7 +46,7 @@ func TestCursorWebSearchApproval(t *testing.T) {
 				}
 				return
 			}
-			if err != nil {
+			if !errors.Is(err, cursorFixtureEOF(tc.inline)) {
 				t.Fatal(err)
 			}
 			flags, payload, n, ok := cursorproto.ParseConnectFrame(written)
@@ -83,7 +84,7 @@ func TestCursorWebFetchRejected(t *testing.T) {
 		}
 		stream.inner.data <- cursorproto.FrameConnectMessage(cursorTestField(7, query), 0)
 		close(stream.inner.data)
-		if err := processH2SessionFrames(t.Context(), stream, nil, nil, nil, cursorMCPHandler{send: func(...pendingMcpExec) {}}, results, nil, nil); err != nil {
+		if err := processH2SessionFrames(t.Context(), stream, nil, nil, nil, cursorMCPHandler{send: func(...pendingMcpExec) {}}, results, nil, nil); !errors.Is(err, cursorFixtureEOF(inline)) {
 			t.Fatal(err)
 		}
 		flags, payload, n, ok := cursorproto.ParseConnectFrame(written)

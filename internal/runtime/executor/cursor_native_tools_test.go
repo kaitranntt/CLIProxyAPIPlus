@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	cursorproto "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/cursor/proto"
@@ -65,7 +66,7 @@ func TestCursorNativeToolRejections(t *testing.T) {
 				err := processH2SessionFrames(t.Context(), stream, nil, nil, nil, cursorMCPHandler{send: func(batch ...pendingMcpExec) {
 					calls += len(batch)
 				}}, results, nil, nil)
-				if err != nil || calls > 1 || (calls == 1) != inline {
+				if !errors.Is(err, cursorFixtureEOF(inline)) || calls > 1 || (calls == 1) != inline {
 					t.Fatalf("MCP calls = %d, error = %v", calls, err)
 				}
 				flags, payload, n, ok := cursorproto.ParseConnectFrame(written)

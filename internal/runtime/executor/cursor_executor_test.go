@@ -725,6 +725,43 @@ func TestCursorResumeCancellationRestoresSession(t *testing.T) {
 	}
 }
 
+type cancelOnCursorHandoff struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (c cancelOnCursorHandoff) Done() <-chan struct{} {
+	c.cancel()
+	return c.Context.Done()
+}
+
+func TestCursorCancelDuringResultHandoff(t *testing.T) {
+	e := NewCursorExecutor(nil)
+	const key = "cursor-test:handoff"
+	s := &cursorSession{
+		owner:          e.beginConversationStream("handoff"),
+		conversationID: "handoff",
+		cancel:         func() {},
+		pending:        []pendingMcpExec{{ToolCallId: "one"}},
+		toolResultCh:   make(chan []toolResultInfo),
+		resumeOutCh:    make(chan cliproxyexecutor.StreamChunk, 1),
+		resumed:        make(chan struct{}),
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := e.resumeWithToolResults(cancelOnCursorHandoff{ctx, cancel}, key, s,
+		&parsedOpenAIRequest{ToolResults: []toolResultInfo{{ToolCallId: "one"}}},
+		sdktranslator.FormatClaude, sdktranslator.FormatOpenAI, cursorTestRequest(true), nil, nil, true)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("want cancellation, got %v", err)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.sessions[key] != s || s.resumeCtx != nil {
+		t.Fatal("canceled handoff did not restore a detached session")
+	}
+}
+
 func TestCursorResumeInvalidSessionIsDiscarded(t *testing.T) {
 	e := NewCursorExecutor(nil)
 	sessionKey := "cursor-test:invalid-session"
@@ -767,7 +804,6 @@ func TestCursorResumeRejectsUnmatchedToolResultAndRestoresSession(t *testing.T) 
 	e := NewCursorExecutor(nil)
 	sessionKey := "cursor-test:pending-session"
 	owner := e.beginConversationStream("pending-session")
-	switched := false
 	session := &cursorSession{
 		pending:        []pendingMcpExec{{ToolCallId: "call-good"}},
 		toolResultCh:   make(chan []toolResultInfo, 1),
@@ -775,7 +811,7 @@ func TestCursorResumeRejectsUnmatchedToolResultAndRestoresSession(t *testing.T) 
 		cancel:         func() {},
 		conversationID: "pending-session",
 		owner:          owner,
-		switchOutput:   func(chan cliproxyexecutor.StreamChunk, context.Context) { switched = true },
+		resumed:        make(chan struct{}),
 	}
 	_, err := e.resumeWithToolResults(
 		context.Background(),
@@ -795,8 +831,8 @@ func TestCursorResumeRejectsUnmatchedToolResultAndRestoresSession(t *testing.T) 
 	e.mu.Lock()
 	restored := e.sessions[sessionKey]
 	e.mu.Unlock()
-	if restored != session || switched {
-		t.Fatalf("unmatched result lost session ownership: restored=%v switched=%v", restored == session, switched)
+	if restored != session || session.resumeCtx != nil {
+		t.Fatalf("unmatched result lost session ownership: restored=%v switched=%v", restored == session, session.resumeCtx != nil)
 	}
 	select {
 	case results := <-session.toolResultCh:
@@ -1016,8 +1052,12 @@ func TestCursorMcpStateReply(t *testing.T) {
 			err := processH2SessionFrames(t.Context(), stream, nil, []cursorproto.McpToolDef{tool}, nil, cursorMCPHandler{send: func(...pendingMcpExec) {
 				called = true
 			}}, results, nil, nil)
-			if called != tc.inline || !errors.Is(err, tc.writeErr) {
-				t.Fatalf("tool called = %v, err = %v; want %v, %v", called, err, tc.inline, tc.writeErr)
+			wantErr := tc.writeErr
+			if wantErr == nil {
+				wantErr = cursorFixtureEOF(tc.inline)
+			}
+			if called != tc.inline || !errors.Is(err, wantErr) {
+				t.Fatalf("tool called = %v, err = %v; want %v, %v", called, err, tc.inline, wantErr)
 			}
 			if tc.writeErr != nil {
 				return
