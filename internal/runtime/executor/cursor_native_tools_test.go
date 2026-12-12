@@ -62,9 +62,9 @@ func TestCursorNativeToolRejections(t *testing.T) {
 				close(stream.inner.data)
 
 				calls := 0
-				err := processH2SessionFrames(t.Context(), stream, nil, nil, nil, func(pendingMcpExec) {
-					calls++
-				}, results, nil, nil)
+				err := processH2SessionFrames(t.Context(), stream, nil, nil, nil, cursorMCPHandler{send: func(batch ...pendingMcpExec) {
+					calls += len(batch)
+				}}, results, nil, nil)
 				if err != nil || calls > 1 || (calls == 1) != inline {
 					t.Fatalf("MCP calls = %d, error = %v", calls, err)
 				}

@@ -38,7 +38,7 @@ func TestCursorWebSearchApproval(t *testing.T) {
 			query := append([]byte{0x3a, byte(len(tc.query))}, tc.query...)
 			stream.inner.data <- cursorproto.FrameConnectMessage(query, 0)
 			close(stream.inner.data)
-			err := processH2SessionFrames(t.Context(), stream, nil, nil, nil, func(pendingMcpExec) {}, results, nil, nil)
+			err := processH2SessionFrames(t.Context(), stream, nil, nil, nil, cursorMCPHandler{send: func(...pendingMcpExec) {}}, results, nil, nil)
 			if tc.want == nil {
 				if err == nil || len(written) != 0 {
 					t.Fatalf("expected an error without approval, got %v, %x", err, written)
@@ -83,7 +83,7 @@ func TestCursorWebFetchRejected(t *testing.T) {
 		}
 		stream.inner.data <- cursorproto.FrameConnectMessage(cursorTestField(7, query), 0)
 		close(stream.inner.data)
-		if err := processH2SessionFrames(t.Context(), stream, nil, nil, nil, func(pendingMcpExec) {}, results, nil, nil); err != nil {
+		if err := processH2SessionFrames(t.Context(), stream, nil, nil, nil, cursorMCPHandler{send: func(...pendingMcpExec) {}}, results, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		flags, payload, n, ok := cursorproto.ParseConnectFrame(written)

@@ -84,7 +84,7 @@ type cursorFrameProcessor func(
 	blobStore map[string][]byte,
 	mcpTools []cursorproto.McpToolDef,
 	onText func(text string, isThinking bool),
-	onMcpExec func(exec pendingMcpExec),
+	mcp cursorMCPHandler,
 	toolResultCh <-chan []toolResultInfo,
 	tokenUsage *cursorTokenUsage,
 	onCheckpoint func(data []byte),
@@ -111,6 +111,21 @@ type pendingMcpExec struct {
 	ToolCallId string
 	ToolName   string
 	Args       string // JSON-encoded args
+}
+
+type cursorMCPHandler struct {
+	parallel bool
+	send     func(...pendingMcpExec)
+}
+
+func cursorAllowsParallelTools(payload, original []byte) bool {
+	for _, raw := range [][]byte{payload, original} {
+		if ojson.GetBytes(raw, "parallel_tool_calls").Type == ojson.False ||
+			ojson.GetBytes(raw, "tool_choice.disable_parallel_tool_use").Type == ojson.True {
+			return false
+		}
+	}
+	return true
 }
 
 // NewCursorExecutor constructs a new executor instance.
@@ -482,8 +497,11 @@ func (e *CursorExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 				fullText.WriteString(text)
 			}
 		},
-		func(toolCall pendingMcpExec) {
-			toolCalls = append(toolCalls, toolCall)
+		cursorMCPHandler{
+			parallel: cursorAllowsParallelTools(req.Payload, opts.OriginalRequest),
+			send: func(batch ...pendingMcpExec) {
+				toolCalls = append(toolCalls, batch...)
+			},
 		},
 		nil,
 		usage,
@@ -863,23 +881,24 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			emitTextDelta,
 		)
 
-		streamErr := e.processFrames(sessionCtx, stream, params.BlobStore, params.McpTools,
-			streamCoalescer.push,
-			func(exec pendingMcpExec) {
+		mcp := cursorMCPHandler{
+			parallel: cursorAllowsParallelTools(req.Payload, opts.OriginalRequest),
+			send: func(batch ...pendingMcpExec) {
 				// Preserve ordering: all assistant text must reach the client
 				// before the tool-call boundary is emitted.
 				streamCoalescer.flush()
 				thinkingActive = false
-				// Each resumable HTTP response contains one client call.
-				toolCallJSON := fmt.Sprintf(`{"tool_calls":[{"index":0,"id":%s,"type":"function","function":{"name":%s,"arguments":%s}}]}`,
-					jsonString(exec.ToolCallId), jsonString(exec.ToolName), jsonString(exec.Args))
-				sendChunkSwitchable(toolCallJSON, "")
+				for index, exec := range batch {
+					toolCallJSON := fmt.Sprintf(`{"tool_calls":[{"index":%d,"id":%s,"type":"function","function":{"name":%s,"arguments":%s}}]}`,
+						index, jsonString(exec.ToolCallId), jsonString(exec.ToolName), jsonString(exec.Args))
+					sendChunkSwitchable(toolCallJSON, "")
+				}
 				sendChunkSwitchable(`{}`, `"tool_calls"`)
 				sendDoneSwitchable()
 
 				if openAICompatible {
 					closeCurrentOutput()
-					log.Debugf("cursor: ended H2 stream after MCP tool call (tool=%s)", exec.ToolName)
+					log.Debugf("cursor: ended H2 stream after %d MCP tool calls", len(batch))
 					return
 				}
 
@@ -887,13 +906,13 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				// Channel closure lets the client submit its tool result immediately;
 				// that request must never observe an empty session map and cold-start.
 				resumeOut := make(chan cliproxyexecutor.StreamChunk, 64)
-				log.Debugf("cursor: saving session %s for MCP tool resume (tool=%s)", sessionKey, exec.ToolName)
+				log.Debugf("cursor: saving session for %d MCP tool results", len(batch))
 				outMu.Lock()
 				session := &cursorSession{
 					stream:       stream,
 					blobStore:    params.BlobStore,
 					mcpTools:     params.McpTools,
-					pending:      []pendingMcpExec{exec},
+					pending:      batch,
 					cancel:       sessionCancel,
 					createdAt:    time.Now(),
 					authID:       authID,
@@ -925,8 +944,9 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				created = time.Now().Unix()
 				outMu.Unlock()
 			},
-			toolResultCh,
-			usage,
+		}
+		streamErr := e.processFrames(sessionCtx, stream, params.BlobStore, params.McpTools,
+			streamCoalescer.push, mcp, toolResultCh, usage,
 			func(cpData []byte) {
 				checkpoint := &savedCheckpoint{
 					data:      cpData,
@@ -1056,21 +1076,10 @@ func (e *CursorExecutor) resumeWithToolResults(
 		restoreSession()
 		return nil, err
 	}
-	matchedPending := false
-	for _, result := range parsed.ToolResults {
-		for _, pending := range session.pending {
-			if result.ToolCallId == pending.ToolCallId {
-				matchedPending = true
-				break
-			}
-		}
-		if matchedPending {
-			break
-		}
-	}
-	if !matchedPending {
+	results, err := matchCursorResults(session.pending, parsed.ToolResults)
+	if err != nil {
 		restoreSession()
-		return nil, fmt.Errorf("cursor: tool results do not match any pending tool call")
+		return nil, err
 	}
 
 	log.Debugf("cursor: resumeWithToolResults: switching output to resumeOutCh and injecting results")
@@ -1082,7 +1091,7 @@ func (e *CursorExecutor) resumeWithToolResults(
 
 	// Inject tool results — this unblocks the intentionally parked session.
 	select {
-	case session.toolResultCh <- parsed.ToolResults:
+	case session.toolResultCh <- results:
 	case <-ctx.Done():
 		restoreSession()
 		return nil, ctx.Err()
@@ -1090,6 +1099,32 @@ func (e *CursorExecutor) resumeWithToolResults(
 
 	// Return the resumeOutCh for the new HTTP handler to read from
 	return &cliproxyexecutor.StreamResult{Chunks: session.resumeOutCh}, nil
+}
+
+// Clients may return results in completion order and replay earlier turns.
+// Validate the entire batch before transferring session ownership to the client.
+func matchCursorResults(calls []pendingMcpExec, history []toolResultInfo) ([]toolResultInfo, error) {
+	index := make(map[string]int, len(calls))
+	for i, call := range calls {
+		index[call.ToolCallId] = i
+	}
+	results := make([]toolResultInfo, len(calls))
+	for _, result := range history {
+		i, ok := index[result.ToolCallId]
+		if !ok {
+			continue
+		}
+		if results[i].ToolCallId != "" {
+			return nil, fmt.Errorf("cursor: duplicate result for pending tool call")
+		}
+		results[i] = result
+	}
+	for _, result := range results {
+		if result.ToolCallId == "" {
+			return nil, fmt.Errorf("cursor: tool results do not match all pending tool calls")
+		}
+	}
+	return results, nil
 }
 
 // --- H2Stream helpers ---
@@ -1318,7 +1353,7 @@ func processH2SessionFrames(
 	blobStore map[string][]byte,
 	mcpTools []cursorproto.McpToolDef,
 	onText func(text string, isThinking bool),
-	onMcpExec func(exec pendingMcpExec),
+	mcp cursorMCPHandler,
 	toolResultCh <-chan []toolResultInfo, // nil for no tool result injection; non-nil to wait for results
 	tokenUsage *cursorTokenUsage, // tracks accumulated token usage (may be nil)
 	onCheckpoint func(data []byte), // called when server sends conversation_checkpoint_update
@@ -1354,10 +1389,26 @@ func processH2SessionFrames(
 		return writeCursorReply(stream, reply)
 	}
 
-	// Cursor can send parallel calls before the client returns the first result.
-	// Keep reading frames, but expose only the queue head on each HTTP response.
-	var pending []pendingMcpExec
+	// ToolRequestsListed can precede or follow execution frames. Its count
+	// includes native tools handled here rather than forwarded to the client.
+	var listed, native int64
+	var collecting []pendingMcpExec
+	var pending [][]pendingMcpExec
 	var results <-chan []toolResultInfo
+	// A cold continuation ends the upstream stream after its first batch.
+	flushBatch := func() (endStream bool) {
+		listed, native = 0, 0
+		if len(collecting) == 0 {
+			return false
+		}
+		pending = append(pending, collecting)
+		collecting = nil
+		if len(pending) == 1 {
+			results = toolResultCh
+			mcp.send(pending[0]...)
+		}
+		return toolResultCh == nil
+	}
 	log.Debugf("cursor: processH2SessionFrames started for streamID=%s, waiting for data...", stream.ID())
 	idleTimer := time.NewTimer(cursorFrameIdleTimeout)
 	defer idleTimer.Stop()
@@ -1375,30 +1426,29 @@ func processH2SessionFrames(
 			if !ok {
 				return nil
 			}
-			call := pending[0]
-			var reply []byte
-			for _, result := range batch {
-				if result.ToolCallId == call.ToolCallId {
-					reply = cursorproto.EncodeExecMcpResult(call.ExecMsgId, call.ExecId, result.Content, false)
-					break
+			if len(batch) != len(pending[0]) {
+				return fmt.Errorf("cursor: incomplete MCP result batch")
+			}
+			for i, call := range pending[0] {
+				reply := cursorproto.EncodeExecMcpResult(call.ExecMsgId, call.ExecId, batch[i].Content, false)
+				if err := writeCursorReply(stream, reply); err != nil {
+					return err
 				}
 			}
-			if reply == nil {
-				return fmt.Errorf("cursor: missing result for pending MCP call")
-			}
-			if err := writeCursorReply(stream, reply); err != nil {
-				return err
-			}
+			pending[0] = nil
 			pending = pending[1:]
 			if len(pending) == 0 {
 				results = nil
 			} else {
-				onMcpExec(pending[0])
+				mcp.send(pending[0]...)
 			}
 		case data, ok := <-stream.Data():
 			idleTimer.Reset(cursorFrameIdleTimeout)
 			if !ok {
 				log.Debugf("cursor: processH2SessionFrames[%s]: exiting: stream data channel closed", stream.ID())
+				if stream.Err() == nil {
+					flushBatch()
+				}
 				return stream.Err() // may be RST_STREAM, GOAWAY, or nil for clean close
 			}
 			// Log first 20 bytes of raw data for debugging
@@ -1450,11 +1500,21 @@ func processH2SessionFrames(
 					// Handled by caller
 
 				case cursorproto.ServerMsgTurnEnded:
+					flushBatch()
 					log.Debugf("cursor: TurnEnded received, stream will finish")
 					return nil // clean completion
 
+				case cursorproto.ServerMsgStepCompleted:
+					if flushBatch() {
+						return nil
+					}
+					continue
 				case cursorproto.ServerMsgHeartbeat:
-					// Server heartbeat, ignore silently
+					// Older streams can omit the list marker. Don't leave their
+					// requests parked indefinitely while heartbeats keep arriving.
+					if len(collecting) > 0 && flushBatch() {
+						return nil
+					}
 					continue
 
 				case cursorproto.ServerMsgTokenDelta:
@@ -1463,8 +1523,12 @@ func processH2SessionFrames(
 					}
 					continue
 
+				case cursorproto.ServerMsgToolRequestsListed:
+					listed = msg.ToolRequestCount
+				case cursorproto.ServerMsgNativeToolStarted:
+					native++
 				case cursorproto.ServerMsgExecMcpArgs:
-					if onMcpExec == nil {
+					if mcp.send == nil {
 						return fmt.Errorf("cursor: no client handler for MCP call")
 					}
 					call := pendingMcpExec{
@@ -1477,19 +1541,19 @@ func processH2SessionFrames(
 					if call.ToolCallId == "" {
 						call.ToolCallId = uuid.New().String()
 					}
-					if toolResultCh == nil {
-						onMcpExec(call)
+					collecting = append(collecting, call)
+					if !mcp.parallel && flushBatch() {
 						return nil
-					}
-					pending = append(pending, call)
-					if len(pending) == 1 {
-						results = toolResultCh
-						onMcpExec(call)
 					}
 
 				default:
 					if err := handleServerRequest(msg); err != nil {
 						return err
+					}
+				}
+				if listed > 0 && native+int64(len(collecting)) >= listed {
+					if flushBatch() {
+						return nil
 					}
 				}
 			}

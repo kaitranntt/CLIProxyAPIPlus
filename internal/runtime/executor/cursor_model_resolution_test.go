@@ -91,7 +91,7 @@ func TestCursorFamilyAccountRouting(t *testing.T) {
 						t.Fatal(errRegister)
 					}
 				}
-				exec := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ func(pendingMcpExec), _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
+				exec := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ cursorMCPHandler, _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
 					onText("answer", false)
 					return nil
 				})

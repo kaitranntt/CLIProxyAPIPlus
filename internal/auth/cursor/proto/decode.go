@@ -42,13 +42,17 @@ const (
 	ServerMsgExecRedactedRead
 	ServerMsgExecMiniSweAgentBash
 	ServerMsgWebFetchQuery
+	ServerMsgNativeToolStarted
+	ServerMsgToolRequestsListed
+	ServerMsgStepCompleted
 )
 
 // DecodedServerMessage holds parsed data from an AgentServerMessage.
 type DecodedServerMessage struct {
 	Type ServerMessageType
 
-	QueryID uint32
+	QueryID          uint32
+	ToolRequestCount int64
 
 	// For text/thinking deltas
 	Text string
@@ -239,8 +243,15 @@ func decodeInteractionUpdate(data []byte, msg *DecodedServerMessage) {
 				msg.Type = ServerMsgThinkingCompleted
 				log.Debugf("decodeInteractionUpdate: ThinkingCompleted")
 			case 2:
-				// tool_call_started - ignore but log
-				log.Debugf("decodeInteractionUpdate: ToolCallStarted (ignored)")
+				// The list count includes native tools (including MCP discovery).
+				// Only count those here: MCP calls are counted on their exec frame.
+				tool := decodeBytesField(val, 2)                         // ToolCallStartedUpdate.tool_call
+				if len(tool) != 0 && decodeBytesField(tool, 15) == nil { // ToolCall.mcp_tool_call
+					msg.Type = ServerMsgNativeToolStarted
+				}
+			case 27: // ToolRequestsListedUpdate
+				msg.Type = ServerMsgToolRequestsListed
+				msg.ToolRequestCount = decodeVarintField(val, 1)
 			case 3:
 				// tool_call_completed - ignore but log
 				log.Debugf("decodeInteractionUpdate: ToolCallCompleted (ignored)")
@@ -260,8 +271,7 @@ func decodeInteractionUpdate(data []byte, msg *DecodedServerMessage) {
 				// step_started - ignore
 				log.Debugf("decodeInteractionUpdate: StepStartedUpdate (ignored)")
 			case 17:
-				// step_completed - ignore
-				log.Debugf("decodeInteractionUpdate: StepCompletedUpdate (ignored)")
+				msg.Type = ServerMsgStepCompleted
 			default:
 				log.Debugf("decodeInteractionUpdate: unknown field %d", num)
 			}
