@@ -50,11 +50,15 @@ func TestCursorHeartbeatDuringListedBatch(t *testing.T) {
 func TestCursorLateListAfterFallback(t *testing.T) {
 	for _, tc := range []struct {
 		boundary protowire.Number
+		want     int
 		next     [][]byte
 	}{
-		{13, [][]byte{cursorListed(1), cursorTestCall(2, "two"), cursorTestCall(3, "three"), cursorListed(2)}},
-		{17, [][]byte{cursorListed(1), cursorTestCall(2, "two"), cursorTestCall(3, "three"), cursorListed(2)}},
-		{17, [][]byte{cursorUpdate(16, nil), cursorListed(2), cursorTestCall(2, "two"), cursorUpdate(13, nil), cursorTestCall(3, "three")}},
+		{13, 2, [][]byte{cursorListed(1), cursorTestCall(2, "two"), cursorTestCall(3, "three"), cursorListed(2)}},
+		{17, 2, [][]byte{cursorListed(1), cursorTestCall(2, "two"), cursorTestCall(3, "three"), cursorListed(2)}},
+		{13, 2, [][]byte{cursorListed(2), cursorTestCall(2, "two"), cursorUpdate(13, nil), cursorTestCall(3, "three")}},
+		{17, 2, [][]byte{cursorListed(2), cursorTestCall(2, "two"), cursorUpdate(13, nil), cursorTestCall(3, "three")}},
+		{17, 2, [][]byte{cursorUpdate(16, nil), cursorListed(2), cursorTestCall(2, "two"), cursorUpdate(13, nil), cursorTestCall(3, "three")}},
+		{13, 1, [][]byte{cursorTestCall(2, "two"), cursorListed(2), cursorUpdate(13, nil)}},
 	} {
 		stream := newFakeCursorStream()
 		stream.data = make(chan []byte, 2)
@@ -80,8 +84,8 @@ func TestCursorLateListAfterFallback(t *testing.T) {
 		stream.data <- bytes.Join(tc.next, nil)
 		select {
 		case second := <-calls:
-			if len(second) != 2 {
-				t.Errorf("after boundary %d got %d calls, want 2", tc.boundary, len(second))
+			if len(second) != tc.want {
+				t.Errorf("after boundary %d got %d calls, want %d", tc.boundary, len(second), tc.want)
 			}
 		case <-ctx.Done():
 			t.Error("missing second batch")
@@ -190,6 +194,18 @@ func TestCursorEOFWithParkedCall(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("upstream was not released")
 	}
+	wrong := []byte(`{"model":"cursor-test-model","stream":true,"messages":[{"role":"user","content":"test"},{"role":"assistant","content":[{"type":"tool_use","id":"wrong","name":"lookup","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"wrong","content":"no"}]}]}`)
+	_, err = e.ExecuteStream(t.Context(), cursorTestAuth(), ex.Request{Model: "cursor-test-model", Payload: wrong},
+		ex.Options{SourceFormat: tr.FormatClaude, OriginalRequest: wrong})
+	if err == nil {
+		t.Fatal("accepted mismatched tool result")
+	}
+	e.mu.Lock()
+	retained := len(e.sessions)
+	e.mu.Unlock()
+	if retained != 1 {
+		t.Fatal("bad result consumed the terminal response")
+	}
 	next, err := cursorClaudeRequest(t.Context(), e, true)
 	if err != nil {
 		t.Fatal(err)
@@ -211,7 +227,6 @@ func TestCursorResumeFullOutput(t *testing.T) {
 	frames := append(cursorTestCall(1, "one"), cursorListed(1)...)
 	text := cursorUpdate(1, cursorTestField(1, bytes.Repeat([]byte("x"), cursorStreamMaxBatch)))
 	s.data <- append(frames, bytes.Repeat(text, 100)...)
-	close(s.data)
 	e := newCursorExecutorHarness(processH2SessionFrames)
 	e.openStream = func(string) (cursorStream, error) { return s, nil }
 	first, err := cursorClaudeRequest(t.Context(), e, false)
@@ -237,11 +252,28 @@ func TestCursorResumeFullOutput(t *testing.T) {
 		}
 		runtime.Gosched()
 	}
+	close(s.data)
+	close(s.done)
+	select {
+	case <-s.dead:
+	case <-ctx.Done():
+		t.Fatal("upstream still open behind a full parked response")
+	}
 	done := make(chan error, 1)
 	go func() {
 		next, err := cursorClaudeRequest(ctx, e, true)
 		if err == nil {
-			for range next.Chunks {
+			var size int
+			for chunk := range next.Chunks {
+				size += bytes.Count(chunk.Payload, bytes.Repeat([]byte("x"), cursorStreamMaxBatch))
+				if chunk.Err != nil {
+					err = chunk.Err
+				}
+			}
+			if size != 100 || !errors.Is(err, io.ErrUnexpectedEOF) {
+				err = errors.New("resume lost buffered text or terminal EOF")
+			} else {
+				err = nil
 			}
 		}
 		done <- err
@@ -253,5 +285,49 @@ func TestCursorResumeFullOutput(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("resume blocked on a full output buffer")
+	}
+}
+
+func TestCursorClaudeErrorFlagType(t *testing.T) {
+	results := []toolResultInfo{{ToolCallId: "a"}, {ToolCallId: "b"}, {ToolCallId: "c"}}
+	restoreClaudeToolErrors(results, []byte(`{"messages":[{"role":"user","content":[
+		{"type":"tool_result","tool_use_id":"b","is_error":"true"},
+		{"type":"tool_result","tool_use_id":"c","is_error":1},
+		{"type":"tool_result","tool_use_id":"a","is_error":true}
+	]}]}`))
+	if !results[0].IsError || results[1].IsError || results[2].IsError {
+		t.Fatalf("only boolean true indicates failure: %+v", results)
+	}
+}
+
+func TestCursorCanceledResumeStopsUpstream(t *testing.T) {
+	s := &cursorResultStream{newFakeCursorStream(), make(chan []byte, 4)}
+	s.data = make(chan []byte, 1)
+	s.data <- append(cursorTestCall(42, "one"), cursorListed(1)...)
+	e := newCursorExecutorHarness(processH2SessionFrames)
+	e.openStream = func(string) (cursorStream, error) { return s, nil }
+	first, err := cursorClaudeRequest(t.Context(), e, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collectCursorStream(t, first)
+	<-s.writes
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err = cursorClaudeRequest(ctx, e, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-s.writes:
+	case <-time.After(2 * time.Second):
+		t.Fatal("tool result never reached upstream")
+	}
+	cancel()
+	select {
+	case <-s.dead:
+	case <-time.After(2 * time.Second):
+		close(s.data)
+		t.Fatal("canceled resume left the upstream active")
 	}
 }

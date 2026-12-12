@@ -95,6 +95,9 @@ func TestCursorParallelMCP(t *testing.T) {
 		{"late group", [][]byte{one, cursorListed(1), two, cursorListed(1)}, true, 1},
 		{"opt out", [][]byte{one, two, cursorListed(2)}, false, 1},
 		{"missing marker", [][]byte{one, heartbeat, two, heartbeat}, true, 1},
+		{"listed after heartbeat fallback", [][]byte{one, heartbeat, two, cursorListed(2)}, true, 1},
+		{"partial after heartbeat fallback", [][]byte{one, heartbeat, cursorUpdate(7, nil), two, cursorListed(2)}, true, 1},
+		{"native-only fallback", [][]byte{native, cursorUpdate(17, nil), cursorListed(1), one, two, cursorListed(2)}, true, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var written []byte
