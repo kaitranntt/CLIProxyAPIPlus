@@ -115,6 +115,18 @@ func EncodeWebSearchApproval(queryID uint32) []byte {
 	return marshal(client)
 }
 
+// EncodeWebFetchRejection denies URL access even if Cursor requests skip_approval.
+func EncodeWebFetchRejection(queryID uint32) []byte {
+	rejected := appendField(nil, 1, []byte("Web fetch is unavailable. Use the client-provided tools instead."))
+	fetch := appendField(nil, 2, rejected) // WebFetchRequestResponse.rejected
+	response := newMsg("InteractionResponse")
+	setUint32(response, "id", queryID)
+	response.SetUnknown(appendField(nil, IR_WebFetchResponse, fetch))
+	client := newMsg("AgentClientMessage")
+	setMsg(client, "interaction_response", response)
+	return marshal(client)
+}
+
 // EncodeRunRequest builds a full AgentClientMessage wrapping an AgentRunRequest.
 // Mirrors buildCursorRequest() in cursor-fetch.ts.
 // If p.RawCheckpoint is set, it is used directly as the conversation_state bytes

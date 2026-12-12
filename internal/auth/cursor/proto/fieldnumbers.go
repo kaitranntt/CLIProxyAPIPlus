@@ -23,6 +23,12 @@ const (
 	ASM_InteractionQuery         = 7 // InteractionQuery
 )
 
+// These query and response variants are newer than the embedded descriptor.
+const (
+	IQ_WebFetchRequest  = 9
+	IR_WebFetchResponse = 9
+)
+
 // AgentRunRequest (msg 91)
 const (
 	ARR_ConversationState = 1 // ConversationStateStructure

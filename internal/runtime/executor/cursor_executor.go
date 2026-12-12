@@ -835,10 +835,7 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	workerOwnsState = true
 	go func() {
 		defer e.releaseConversationStream(conversationId, streamOwner)
-		var resumeOutCh chan cliproxyexecutor.StreamChunk
-		_ = resumeOutCh
 		thinkingActive := false
-		toolCallIndex := 0
 		usage := &cursorTokenUsage{}
 		usage.setInputEstimate(len(payload))
 
@@ -873,9 +870,9 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				// before the tool-call boundary is emitted.
 				streamCoalescer.flush()
 				thinkingActive = false
-				toolCallJSON := fmt.Sprintf(`{"tool_calls":[{"index":%d,"id":%s,"type":"function","function":{"name":%s,"arguments":%s}}]}`,
-					toolCallIndex, jsonString(exec.ToolCallId), jsonString(exec.ToolName), jsonString(exec.Args))
-				toolCallIndex++
+				// Each resumable HTTP response contains one client call.
+				toolCallJSON := fmt.Sprintf(`{"tool_calls":[{"index":0,"id":%s,"type":"function","function":{"name":%s,"arguments":%s}}]}`,
+					jsonString(exec.ToolCallId), jsonString(exec.ToolName), jsonString(exec.Args))
 				sendChunkSwitchable(toolCallJSON, "")
 				sendChunkSwitchable(`{}`, `"tool_calls"`)
 				sendDoneSwitchable()
@@ -904,11 +901,9 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 					resumeOutCh:  resumeOut,
 					switchOutput: func(ch chan cliproxyexecutor.StreamChunk, outputCtx context.Context) {
 						outMu.Lock()
-						currentOut = ch
-						currentOutputCtx = outputCtx
-						streamParam = nil
-						chatId = "chatcmpl-" + uuid.New().String()[:28]
-						created = time.Now().Unix()
+						if currentOut == ch {
+							currentOutputCtx = outputCtx
+						}
 						outMu.Unlock()
 					},
 				}
@@ -918,19 +913,17 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 					stream.Close()
 					return
 				}
-				resumeOutCh = resumeOut
-
-				// Publish and close under the output lock. An immediate resume can
-				// find the session, but switchOutput cannot replace currentOut until
-				// the original response has been closed.
+				// Park on the next buffered output immediately. An upstream error
+				// before the client submits its result must reach that next request.
 				if currentOut != nil {
 					close(currentOut)
-					currentOut = nil
 				}
+				currentOut = resumeOut
+				currentOutputCtx = sessionCtx
+				streamParam = nil
+				chatId = "chatcmpl-" + uuid.New().String()[:28]
+				created = time.Now().Unix()
 				outMu.Unlock()
-
-				// processH2SessionFrames will now block on toolResultCh (inline wait loop)
-				// while continuing to handle KV messages.
 			},
 			toolResultCh,
 			usage,
@@ -1082,9 +1075,7 @@ func (e *CursorExecutor) resumeWithToolResults(
 
 	log.Debugf("cursor: resumeWithToolResults: switching output to resumeOutCh and injecting results")
 
-	// Switch the output channel BEFORE injecting results, so that when
-	// processH2SessionFrames unblocks and starts emitting text, it writes
-	// to the resumeOutCh which the new HTTP handler is reading from.
+	// Attach the new request context before waking the frame processor.
 	if session.switchOutput != nil {
 		session.switchOutput(session.resumeOutCh, ctx)
 	}
@@ -1348,6 +1339,8 @@ func processH2SessionFrames(
 			reply = cursorproto.EncodeKvSetBlobResult(msg.KvId)
 		case cursorproto.ServerMsgWebSearchQuery:
 			reply = cursorproto.EncodeWebSearchApproval(msg.QueryID)
+		case cursorproto.ServerMsgWebFetchQuery:
+			reply = cursorproto.EncodeWebFetchRejection(msg.QueryID)
 		case cursorproto.ServerMsgExecRequestCtx:
 			reply = cursorproto.EncodeExecRequestContextResult(msg.ExecMsgId, msg.ExecId, mcpTools)
 		case cursorproto.ServerMsgExecMcpState:
@@ -1361,6 +1354,10 @@ func processH2SessionFrames(
 		return writeCursorReply(stream, reply)
 	}
 
+	// Cursor can send parallel calls before the client returns the first result.
+	// Keep reading frames, but expose only the queue head on each HTTP response.
+	var pending []pendingMcpExec
+	var results <-chan []toolResultInfo
 	log.Debugf("cursor: processH2SessionFrames started for streamID=%s, waiting for data...", stream.ID())
 	idleTimer := time.NewTimer(cursorFrameIdleTimeout)
 	defer idleTimer.Stop()
@@ -1374,6 +1371,30 @@ func processH2SessionFrames(
 			// server request went unanswered (or the pipeline froze) and the
 			// turn would otherwise hang forever.
 			return fmt.Errorf("cursor: no frames for %v (stranded server request?)", cursorFrameIdleTimeout)
+		case batch, ok := <-results:
+			if !ok {
+				return nil
+			}
+			call := pending[0]
+			var reply []byte
+			for _, result := range batch {
+				if result.ToolCallId == call.ToolCallId {
+					reply = cursorproto.EncodeExecMcpResult(call.ExecMsgId, call.ExecId, result.Content, false)
+					break
+				}
+			}
+			if reply == nil {
+				return fmt.Errorf("cursor: missing result for pending MCP call")
+			}
+			if err := writeCursorReply(stream, reply); err != nil {
+				return err
+			}
+			pending = pending[1:]
+			if len(pending) == 0 {
+				results = nil
+			} else {
+				onMcpExec(pending[0])
+			}
 		case data, ok := <-stream.Data():
 			idleTimer.Reset(cursorFrameIdleTimeout)
 			if !ok {
@@ -1412,8 +1433,7 @@ func processH2SessionFrames(
 
 				msg, err := cursorproto.DecodeAgentServerMessage(payload)
 				if err != nil {
-					log.Debugf("cursor: failed to decode server message: %v", err)
-					continue
+					return fmt.Errorf("cursor: decode server message: %w", err)
 				}
 
 				log.Debugf("cursor: decoded server message type=%d", msg.Type)
@@ -1444,83 +1464,27 @@ func processH2SessionFrames(
 					continue
 
 				case cursorproto.ServerMsgExecMcpArgs:
-					if onMcpExec != nil {
-						decodedArgs := decodeMcpArgsToJSON(msg.McpArgs)
-						toolCallId := normalizeToolCallID(msg.McpToolCallId)
-						if toolCallId == "" {
-							toolCallId = uuid.New().String()
-						}
-						log.Debugf("cursor: received mcpArgs from server: execMsgId=%d execId=%q toolName=%s toolCallId=%s",
-							msg.ExecMsgId, msg.ExecId, msg.McpToolName, toolCallId)
-						pending := pendingMcpExec{
-							ExecMsgId:  msg.ExecMsgId,
-							ExecId:     msg.ExecId,
-							ToolCallId: toolCallId,
-							ToolName:   msg.McpToolName,
-							Args:       decodedArgs,
-						}
-						onMcpExec(pending)
-
-						if toolResultCh == nil {
-							return nil
-						}
-
-						// Inline mode: wait for tool result while handling KV/heartbeat
-						log.Debugf("cursor: waiting for tool result on channel (inline mode)...")
-						var toolResults []toolResultInfo
-						waitIdle := time.NewTimer(cursorFrameIdleTimeout)
-						defer waitIdle.Stop()
-					waitLoop:
-						for {
-							// Another complete request may share the MCP call's HTTP/2 chunk.
-							if flags, payload, n, ok := cursorproto.ParseConnectFrame(buf.Bytes()); ok {
-								buf.Next(n)
-								if flags&cursorproto.ConnectEndStreamFlag != 0 {
-									continue
-								}
-								request, err := cursorproto.DecodeAgentServerMessage(payload)
-								if err != nil {
-									continue
-								}
-								if err := handleServerRequest(request); err != nil {
-									return err
-								}
-								continue
-							}
-							select {
-							case <-ctx.Done():
-								return ctx.Err()
-							case <-waitIdle.C:
-								return fmt.Errorf("cursor: no frames for %v while waiting for tool result (stranded server request?)", cursorFrameIdleTimeout)
-							case results, ok := <-toolResultCh:
-								if !ok {
-									return nil
-								}
-								toolResults = results
-								break waitLoop
-							case waitData, ok := <-stream.Data():
-								if !ok {
-									return stream.Err()
-								}
-								waitIdle.Reset(cursorFrameIdleTimeout)
-								buf.Write(waitData)
-							case <-stream.Done():
-								return stream.Err()
-							}
-						}
-
-						// Send MCP result
-						for _, tr := range toolResults {
-							if tr.ToolCallId == pending.ToolCallId {
-								log.Debugf("cursor: sending inline MCP result for tool=%s", pending.ToolName)
-								resultBytes := cursorproto.EncodeExecMcpResult(pending.ExecMsgId, pending.ExecId, tr.Content, false)
-								if errReply := writeCursorReply(stream, resultBytes); errReply != nil {
-									return errReply
-								}
-								break
-							}
-						}
-						continue
+					if onMcpExec == nil {
+						return fmt.Errorf("cursor: no client handler for MCP call")
+					}
+					call := pendingMcpExec{
+						ExecMsgId:  msg.ExecMsgId,
+						ExecId:     msg.ExecId,
+						ToolCallId: normalizeToolCallID(msg.McpToolCallId),
+						ToolName:   msg.McpToolName,
+						Args:       decodeMcpArgsToJSON(msg.McpArgs),
+					}
+					if call.ToolCallId == "" {
+						call.ToolCallId = uuid.New().String()
+					}
+					if toolResultCh == nil {
+						onMcpExec(call)
+						return nil
+					}
+					pending = append(pending, call)
+					if len(pending) == 1 {
+						results = toolResultCh
+						onMcpExec(call)
 					}
 
 				default:

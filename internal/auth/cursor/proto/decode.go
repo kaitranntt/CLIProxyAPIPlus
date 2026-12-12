@@ -32,7 +32,7 @@ const (
 	ServerMsgExecShellStream                       // Rejected: shell stream
 	ServerMsgExecBgShellSpawn                      // Rejected: background shell
 	ServerMsgExecWriteShellStdin                   // Rejected: write shell stdin
-	ServerMsgExecOther                             // Other exec types (respond with empty)
+	ServerMsgExecOther                             // Unsupported exec request
 	ServerMsgTurnEnded                             // Turn has ended (no more output)
 	ServerMsgHeartbeat                             // Server heartbeat
 	ServerMsgTokenDelta                            // Token usage delta
@@ -41,6 +41,7 @@ const (
 	ServerMsgWebSearchQuery                        // Native web search approval
 	ServerMsgExecRedactedRead
 	ServerMsgExecMiniSweAgentBash
+	ServerMsgWebFetchQuery
 )
 
 // DecodedServerMessage holds parsed data from an AgentServerMessage.
@@ -87,7 +88,7 @@ type DecodedServerMessage struct {
 // server request that must receive an inline client reply.
 func isReplyRequiredType(t ServerMessageType) bool {
 	switch t {
-	case ServerMsgKvGetBlob, ServerMsgKvSetBlob, ServerMsgWebSearchQuery,
+	case ServerMsgKvGetBlob, ServerMsgKvSetBlob, ServerMsgWebSearchQuery, ServerMsgWebFetchQuery,
 		ServerMsgExecRequestCtx, ServerMsgExecMcpArgs, ServerMsgExecMcpState,
 		ServerMsgExecRedactedRead, ServerMsgExecMiniSweAgentBash,
 		ServerMsgExecShellArgs, ServerMsgExecReadArgs, ServerMsgExecWriteArgs,
@@ -135,24 +136,20 @@ func DecodeAgentServerMessage(data []byte) (*DecodedServerMessage, error) {
 					decodeInteractionUpdate(val, msg)
 				}
 			case ASM_InteractionQuery:
-				query := newMsg("InteractionQuery")
-				if err := proto.Unmarshal(val, query); err != nil {
-					return msg, fmt.Errorf("invalid interaction query: %w", err)
-				}
-				// Newer query variants may be unknown to the embedded descriptor.
-				if len(query.GetUnknown()) != 0 || !query.Has(field(query, "web_search_request_query")) {
-					continue
-				}
-				search := query.Get(field(query, "web_search_request_query")).Message()
-				if search.Has(search.Descriptor().Fields().ByName("args")) {
-					msg.Type = ServerMsgWebSearchQuery
-					msg.QueryID = uint32(query.Get(field(query, "id")).Uint())
+				if err := decodeInteractionQuery(val, msg); err != nil {
+					return msg, err
 				}
 			case ASM_ExecServerMessage:
 				log.Debugf("DecodeAgentServerMessage: calling decodeExecServerMessage")
 				decodeExecServerMessage(val, msg)
+				if msg.Type == ServerMsgExecOther {
+					return msg, fmt.Errorf("unsupported Cursor exec request field %d", msg.ExecFieldNumber)
+				}
 			case ASM_KvServerMessage:
 				decodeKvServerMessage(val, msg)
+				if msg.Type != ServerMsgKvGetBlob && msg.Type != ServerMsgKvSetBlob {
+					return msg, fmt.Errorf("unsupported Cursor KV request")
+				}
 			case ASM_ConversationCheckpoint:
 				msg.Type = ServerMsgCheckpoint
 				msg.CheckpointData = append([]byte(nil), val...) // copy raw bytes
@@ -177,6 +174,36 @@ func DecodeAgentServerMessage(data []byte) (*DecodedServerMessage, error) {
 	}
 
 	return msg, nil
+}
+
+func decodeInteractionQuery(data []byte, msg *DecodedServerMessage) error {
+	query := newMsg("InteractionQuery")
+	if err := proto.Unmarshal(data, query); err != nil {
+		return fmt.Errorf("invalid Cursor interaction query: %w", err)
+	}
+	msg.QueryID = uint32(query.Get(field(query, "id")).Uint())
+	variant := query.WhichOneof(query.Descriptor().Oneofs().ByName("query"))
+	if raw := query.GetUnknown(); len(raw) != 0 {
+		// Never approve a search if an unrecognized variant shares the envelope.
+		num, typ, n := protowire.ConsumeField(raw)
+		if variant != nil || num != IQ_WebFetchRequest || typ != protowire.BytesType || n != len(raw) {
+			return fmt.Errorf("unsupported Cursor interaction query field %d", num)
+		}
+		msg.Type = ServerMsgWebFetchQuery
+		return nil
+	}
+	if variant == nil {
+		return fmt.Errorf("missing Cursor interaction query")
+	}
+	if variant.Name() != "web_search_request_query" {
+		return fmt.Errorf("unsupported Cursor interaction query field %d (%s)", variant.Number(), variant.Name())
+	}
+	search := query.Get(variant).Message()
+	if !search.Has(search.Descriptor().Fields().ByName("args")) {
+		return fmt.Errorf("missing Cursor web search arguments")
+	}
+	msg.Type = ServerMsgWebSearchQuery
+	return nil
 }
 
 func decodeInteractionUpdate(data []byte, msg *DecodedServerMessage) {
@@ -400,6 +427,8 @@ func decodeExecServerMessage(data []byte, msg *DecodedServerMessage) {
 				decodeShellArgs(val, msg) // same structure
 			case ESM_WriteShellStdinArgs:
 				msg.Type = ServerMsgExecWriteShellStdin
+			case 19, 57: // span_context and machine_id are metadata, not exec requests
+				continue
 			default:
 				// Unknown exec types - only set if we haven't identified the type yet
 				// (other fields like span_context (19) come after the exec type field)

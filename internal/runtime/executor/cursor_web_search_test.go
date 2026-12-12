@@ -20,7 +20,6 @@ func TestCursorWebSearchApproval(t *testing.T) {
 	}{
 		{"default ID", search, false, []byte{0x32, 4, 0x12, 2, 0x0a, 0}},
 		{"inline", append(search, id...), true, []byte{0x32, 7, 0x08, 0xac, 2, 0x12, 2, 0x0a, 0}},
-		{"web fetch", []byte{0x4a, 0}, false, nil},
 		{"unknown query", []byte{0x7a, 0}, true, nil},
 		{"search overridden by fetch", append(search, 0x4a, 0), false, nil},
 		{"missing arguments", []byte{0x12, 0}, false, nil},
@@ -39,14 +38,15 @@ func TestCursorWebSearchApproval(t *testing.T) {
 			query := append([]byte{0x3a, byte(len(tc.query))}, tc.query...)
 			stream.inner.data <- cursorproto.FrameConnectMessage(query, 0)
 			close(stream.inner.data)
-			if err := processH2SessionFrames(t.Context(), stream, nil, nil, nil, func(pendingMcpExec) {}, results, nil, nil); err != nil {
-				t.Fatal(err)
-			}
+			err := processH2SessionFrames(t.Context(), stream, nil, nil, nil, func(pendingMcpExec) {}, results, nil, nil)
 			if tc.want == nil {
-				if len(written) != 0 {
-					t.Fatalf("unexpected approval: %x", written)
+				if err == nil || len(written) != 0 {
+					t.Fatalf("expected an error without approval, got %v, %x", err, written)
 				}
 				return
+			}
+			if err != nil {
+				t.Fatal(err)
 			}
 			flags, payload, n, ok := cursorproto.ParseConnectFrame(written)
 			if !ok || flags != 0 || n != len(written) {
@@ -63,5 +63,40 @@ func TestCursorWebSearchApproval(t *testing.T) {
 				t.Fatalf("wrote %x, want %x", payload, tc.want)
 			}
 		})
+	}
+}
+
+func TestCursorWebFetchRejected(t *testing.T) {
+	for _, inline := range []bool{false, true} {
+		var written []byte
+		stream := &recordingCursorStream{inner: newFakeCursorStream(), capture: &written}
+		stream.inner.data = make(chan []byte, 2)
+		var results chan []toolResultInfo
+		if inline {
+			results = make(chan []toolResultInfo)
+			stream.inner.data <- cursorTestCall(1, "pending")
+		}
+		// The embedded schema predates WebFetch. Include skip_approval=true.
+		query := cursorTestField(9, []byte{0x0a, 0, 0x10, 1})
+		if inline {
+			query = append(query, 8, 42)
+		}
+		stream.inner.data <- cursorproto.FrameConnectMessage(cursorTestField(7, query), 0)
+		close(stream.inner.data)
+		if err := processH2SessionFrames(t.Context(), stream, nil, nil, nil, func(pendingMcpExec) {}, results, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		flags, payload, n, ok := cursorproto.ParseConnectFrame(written)
+		if !ok || flags != 0 || n != len(written) {
+			t.Fatalf("expected one fetch denial, got %x", written)
+		}
+		response := cursorReplyFields(t, cursorReplyFields(t, payload)[6])
+		fetch := cursorReplyFields(t, response[9])
+		if len(fetch) != 1 || len(cursorReplyFields(t, fetch[2])[1]) == 0 || response[2] != nil {
+			t.Fatalf("expected only a web fetch rejection, got %x", response)
+		}
+		if (inline && string(response[1]) != "\x2a") || (!inline && len(response[1]) > 0 && string(response[1]) != "\x00") {
+			t.Fatalf("wrong query ID %x", response[1])
+		}
 	}
 }
