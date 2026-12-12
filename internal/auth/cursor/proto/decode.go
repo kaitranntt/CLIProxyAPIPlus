@@ -36,6 +36,7 @@ const (
 	ServerMsgHeartbeat                             // Server heartbeat
 	ServerMsgTokenDelta                            // Token usage delta
 	ServerMsgCheckpoint                            // Conversation checkpoint update
+	ServerMsgExecMcpState                          // Server requests the current MCP catalog
 )
 
 // DecodedServerMessage holds parsed data from an AgentServerMessage.
@@ -58,6 +59,7 @@ type DecodedServerMessage struct {
 	McpToolName   string
 	McpToolCallId string
 	McpArgs       map[string][]byte // arg name -> protobuf-encoded value
+	McpServerIDs  []string
 
 	// For rejection context
 	Path             string
@@ -80,7 +82,7 @@ type DecodedServerMessage struct {
 func isReplyRequiredType(t ServerMessageType) bool {
 	switch t {
 	case ServerMsgKvGetBlob, ServerMsgKvSetBlob,
-		ServerMsgExecRequestCtx, ServerMsgExecMcpArgs,
+		ServerMsgExecRequestCtx, ServerMsgExecMcpArgs, ServerMsgExecMcpState,
 		ServerMsgExecShellArgs, ServerMsgExecReadArgs, ServerMsgExecWriteArgs,
 		ServerMsgExecDeleteArgs, ServerMsgExecLsArgs, ServerMsgExecGrepArgs,
 		ServerMsgExecFetchArgs, ServerMsgExecDiagnostics, ServerMsgExecShellStream,
@@ -339,6 +341,8 @@ func decodeExecServerMessage(data []byte, msg *DecodedServerMessage) {
 			case ESM_McpArgs:
 				msg.Type = ServerMsgExecMcpArgs
 				decodeMcpArgs(val, msg)
+			case ESM_McpStateExecArgs:
+				decodeMcpStateArgs(val, msg)
 			case ESM_ShellArgs:
 				msg.Type = ServerMsgExecShellArgs
 				decodeShellArgs(val, msg)
@@ -386,6 +390,31 @@ func decodeExecServerMessage(data []byte, msg *DecodedServerMessage) {
 			data = data[n:]
 		}
 	}
+}
+
+func decodeMcpStateArgs(data []byte, msg *DecodedServerMessage) {
+	for len(data) > 0 {
+		num, typ, n := protowire.ConsumeTag(data)
+		if n < 0 {
+			return
+		}
+		data = data[n:]
+		if num == 1 && typ == protowire.BytesType { // repeated server_identifiers
+			id, size := protowire.ConsumeString(data)
+			if size < 0 {
+				return
+			}
+			msg.McpServerIDs = append(msg.McpServerIDs, id)
+			data = data[size:]
+		} else {
+			size := protowire.ConsumeFieldValue(num, typ, data)
+			if size < 0 {
+				return
+			}
+			data = data[size:]
+		}
+	}
+	msg.Type = ServerMsgExecMcpState
 }
 
 func decodeMcpArgs(data []byte, msg *DecodedServerMessage) {

@@ -439,8 +439,7 @@ func (e *CursorExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	parsed := parseOpenAIRequest(payload)
 	sessionID := extractClaudeCodeSessionId(req.Payload)
 	conversationID := deriveConversationId(apiKeyFromContext(ctx), sessionID, parsed.SystemPrompt)
-	openAICompatible := isOpenAICompatibleSourceFormat(from)
-	if openAICompatible && len(parsed.ToolResults) > 0 {
+	if isOpenAICompatibleSourceFormat(from) && len(parsed.ToolResults) > 0 {
 		e.retireConversationState(conversationID)
 		log.Infof("cursor: using cold continuation for %d non-stream tool result(s)", len(parsed.ToolResults))
 		flattenConversationIntoUserText(parsed)
@@ -475,12 +474,6 @@ func (e *CursorExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	var toolCalls []pendingMcpExec
 	usage := &cursorTokenUsage{}
 	usage.setInputEstimate(len(payload))
-	var onMcpExec func(pendingMcpExec)
-	if openAICompatible {
-		onMcpExec = func(toolCall pendingMcpExec) {
-			toolCalls = append(toolCalls, toolCall)
-		}
-	}
 	if streamErr := e.processFrames(sessionCtx, stream, params.BlobStore, params.McpTools,
 		func(text string, isThinking bool) {
 			if isThinking {
@@ -489,7 +482,9 @@ func (e *CursorExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 				fullText.WriteString(text)
 			}
 		},
-		onMcpExec,
+		func(toolCall pendingMcpExec) {
+			toolCalls = append(toolCalls, toolCall)
+		},
 		nil,
 		usage,
 		nil,
@@ -1449,6 +1444,12 @@ func processH2SessionFrames(
 						return errReply
 					}
 
+				case cursorproto.ServerMsgExecMcpState:
+					resp := cursorproto.EncodeExecMcpStateResult(msg.ExecMsgId, msg.ExecId, msg.McpServerIDs, mcpTools)
+					if errReply := writeCursorReply(stream, resp); errReply != nil {
+						return errReply
+					}
+
 				case cursorproto.ServerMsgExecMcpArgs:
 					if onMcpExec != nil {
 						decodedArgs := decodeMcpArgsToJSON(msg.McpArgs)
@@ -1527,6 +1528,11 @@ func processH2SessionFrames(
 										}
 									case cursorproto.ServerMsgExecRequestCtx:
 										if errReply := writeCursorReply(stream, cursorproto.EncodeExecRequestContextResult(wmsg.ExecMsgId, wmsg.ExecId, mcpTools)); errReply != nil {
+											return errReply
+										}
+									case cursorproto.ServerMsgExecMcpState:
+										resp := cursorproto.EncodeExecMcpStateResult(wmsg.ExecMsgId, wmsg.ExecId, wmsg.McpServerIDs, mcpTools)
+										if errReply := writeCursorReply(stream, resp); errReply != nil {
 											return errReply
 										}
 									case cursorproto.ServerMsgCheckpoint:

@@ -95,6 +95,7 @@ const (
 	MTD_InputSchema        = 3 // bytes
 	MTD_ProviderIdentifier = 4 // string
 	MTD_ToolName           = 5 // string
+	MTD_InputSchemaJson    = 6 // string
 )
 
 // ConversationTurnStructure (msg 70) oneof "turn"
@@ -185,6 +186,7 @@ const (
 	ESM_BackgroundShellSpawn = 16 // BackgroundShellSpawnArgs
 	ESM_FetchArgs            = 20 // FetchArgs
 	ESM_WriteShellStdinArgs  = 23 // WriteShellStdinArgs
+	ESM_McpStateExecArgs     = 36
 )
 
 // ExecClientMessage
@@ -205,6 +207,7 @@ const (
 	ECM_BackgroundShellSpawnRes = 16
 	ECM_FetchResult             = 20
 	ECM_WriteShellStdinResult   = 23
+	ECM_McpStateExecResult      = 36
 )
 
 // McpArgs

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	log "github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -222,15 +223,7 @@ func EncodeRunRequest(p *RunRequestParams) []byte {
 		toolsField := field(mcpTools, "mcp_tools")
 		toolsList := mcpTools.Mutable(toolsField).List()
 		for _, tool := range p.McpTools {
-			td := newMsg("McpToolDefinition")
-			setStr(td, "name", tool.Name)
-			setStr(td, "description", tool.Description)
-			if len(tool.InputSchema) > 0 {
-				setBytes(td, "input_schema", jsonToProtobufValueBytes(tool.InputSchema))
-			}
-			setStr(td, "provider_identifier", "proxy")
-			setStr(td, "tool_name", tool.Name)
-			toolsList.Append(protoreflect.ValueOfMessage(td.ProtoReflect()))
+			toolsList.Append(protoreflect.ValueOfMessage(mcpToolDefinition(tool)))
 		}
 		setMsg(arr, "mcp_tools", mcpTools)
 	}
@@ -284,15 +277,7 @@ func encodeRunRequestWithCheckpoint(p *RunRequestParams) []byte {
 		toolsField := field(mcpTools, "mcp_tools")
 		toolsList := mcpTools.Mutable(toolsField).List()
 		for _, tool := range p.McpTools {
-			td := newMsg("McpToolDefinition")
-			setStr(td, "name", tool.Name)
-			setStr(td, "description", tool.Description)
-			if len(tool.InputSchema) > 0 {
-				setBytes(td, "input_schema", jsonToProtobufValueBytes(tool.InputSchema))
-			}
-			setStr(td, "provider_identifier", "proxy")
-			setStr(td, "tool_name", tool.Name)
-			toolsList.Append(protoreflect.ValueOfMessage(td.ProtoReflect()))
+			toolsList.Append(protoreflect.ValueOfMessage(mcpToolDefinition(tool)))
 		}
 		mcpToolsBytes = marshal(mcpTools)
 	}
@@ -344,15 +329,7 @@ func EncodeResumeRequest(p *ResumeRequestParams) []byte {
 		toolsField := field(rc, "tools")
 		toolsList := rc.Mutable(toolsField).List()
 		for _, tool := range p.McpTools {
-			td := newMsg("McpToolDefinition")
-			setStr(td, "name", tool.Name)
-			setStr(td, "description", tool.Description)
-			if len(tool.InputSchema) > 0 {
-				setBytes(td, "input_schema", jsonToProtobufValueBytes(tool.InputSchema))
-			}
-			setStr(td, "provider_identifier", "proxy")
-			setStr(td, "tool_name", tool.Name)
-			toolsList.Append(protoreflect.ValueOfMessage(td.ProtoReflect()))
+			toolsList.Append(protoreflect.ValueOfMessage(mcpToolDefinition(tool)))
 		}
 	}
 
@@ -382,15 +359,7 @@ func EncodeResumeRequest(p *ResumeRequestParams) []byte {
 		toolsField := field(mcpTools, "mcp_tools")
 		toolsList := mcpTools.Mutable(toolsField).List()
 		for _, tool := range p.McpTools {
-			td := newMsg("McpToolDefinition")
-			setStr(td, "name", tool.Name)
-			setStr(td, "description", tool.Description)
-			if len(tool.InputSchema) > 0 {
-				setBytes(td, "input_schema", jsonToProtobufValueBytes(tool.InputSchema))
-			}
-			setStr(td, "provider_identifier", "proxy")
-			setStr(td, "tool_name", tool.Name)
-			toolsList.Append(protoreflect.ValueOfMessage(td.ProtoReflect()))
+			toolsList.Append(protoreflect.ValueOfMessage(mcpToolDefinition(tool)))
 		}
 		setMsg(arr, "mcp_tools", mcpTools)
 	}
@@ -432,6 +401,18 @@ func EncodeKvSetBlobResult(kvId uint32) []byte {
 	return marshal(acm)
 }
 
+const mcpProvider = "proxy"
+
+func mcpToolDefinition(tool McpToolDef) *dynamicpb.Message {
+	td := newMsg("McpToolDefinition")
+	setStr(td, "name", tool.Name)
+	setStr(td, "description", tool.Description)
+	setBytes(td, "input_schema", jsonToProtobufValueBytes(tool.InputSchema))
+	setStr(td, "provider_identifier", mcpProvider)
+	setStr(td, "tool_name", tool.Name)
+	return td
+}
+
 // --- Exec response encoders ---
 // Mirrors handleExecMessage() and sendExec() in cursor-fetch.ts
 
@@ -443,15 +424,7 @@ func EncodeExecRequestContextResult(execMsgId uint32, execId string, tools []Mcp
 		toolsField := field(rc, "tools")
 		toolsList := rc.Mutable(toolsField).List()
 		for _, tool := range tools {
-			td := newMsg("McpToolDefinition")
-			setStr(td, "name", tool.Name)
-			setStr(td, "description", tool.Description)
-			if len(tool.InputSchema) > 0 {
-				setBytes(td, "input_schema", jsonToProtobufValueBytes(tool.InputSchema))
-			}
-			setStr(td, "provider_identifier", "proxy")
-			setStr(td, "tool_name", tool.Name)
-			toolsList.Append(protoreflect.ValueOfMessage(td.ProtoReflect()))
+			toolsList.Append(protoreflect.ValueOfMessage(mcpToolDefinition(tool)))
 		}
 	}
 
@@ -464,6 +437,33 @@ func EncodeExecRequestContextResult(execMsgId uint32, execId string, tools []Mcp
 	setMsg(rcr, "success", rcs)
 
 	return encodeExecClientMsg(execMsgId, execId, "request_context_result", rcr)
+}
+
+// EncodeExecMcpStateResult reports only the proxy catalog. The embedded descriptor
+// predates exec field 36 and the JSON schema field on McpToolDefinition.
+func EncodeExecMcpStateResult(execMsgId uint32, execId string, serverIDs []string, tools []McpToolDef) []byte {
+	appendField := func(dst []byte, num protowire.Number, value []byte) []byte {
+		return protowire.AppendBytes(protowire.AppendTag(dst, num, protowire.BytesType), value)
+	}
+	var success []byte
+	if len(serverIDs) == 0 || slices.Contains(serverIDs, mcpProvider) {
+		server := appendField(nil, 1, []byte(mcpProvider))   // name
+		server = appendField(server, 2, []byte(mcpProvider)) // identifier
+		for _, tool := range tools {
+			def := marshal(mcpToolDefinition(tool))
+			if len(tool.InputSchema) > 0 {
+				def = appendField(def, MTD_InputSchemaJson, tool.InputSchema)
+			}
+			server = appendField(server, 5, def)
+		}
+		server = appendField(server, 7, []byte("connected"))
+		success = appendField(nil, 1, server)
+	}
+	result := appendField(nil, 1, success)
+	exec := protowire.AppendVarint(protowire.AppendTag(nil, ECM_Id, protowire.VarintType), uint64(execMsgId))
+	exec = appendField(exec, ECM_ExecId, []byte(execId))
+	exec = appendField(exec, ECM_McpStateExecResult, result)
+	return appendField(nil, ACM_ExecClientMessage, exec)
 }
 
 // EncodeExecMcpResult responds with MCP tool result.
