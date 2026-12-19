@@ -46,7 +46,7 @@ func ResolveModelInfo(name, modelType string, support *registry.ThinkingSupport)
 	return info
 }
 
-// NormalizeThinkingSupport clones and normalizes configured reasoning levels.
+// NormalizeThinkingSupport clones and normalizes configured reasoning levels and modes.
 func NormalizeThinkingSupport(raw *registry.ThinkingSupport) *registry.ThinkingSupport {
 	if raw == nil {
 		return nil
@@ -70,6 +70,15 @@ func NormalizeThinkingSupport(raw *registry.ThinkingSupport) *registry.ThinkingS
 		}
 		seen[level] = struct{}{}
 		normalized.Levels = append(normalized.Levels, level)
+	}
+	normalized.Modes = nil
+	clear(seen)
+	for _, value := range raw.Modes {
+		mode := strings.ToLower(strings.TrimSpace(value))
+		if _, exists := seen[mode]; mode != "" && !exists {
+			seen[mode] = struct{}{}
+			normalized.Modes = append(normalized.Modes, mode)
+		}
 	}
 	return &normalized
 }
