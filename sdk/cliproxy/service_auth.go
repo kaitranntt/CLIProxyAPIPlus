@@ -20,20 +20,9 @@ import (
 
 // newDefaultAuthManager creates a default authentication manager with supported OAuth providers.
 func newDefaultAuthManager() *sdkAuth.Manager {
-	return sdkAuth.NewManager(
-		sdkAuth.GetTokenStore(),
-		sdkAuth.NewCodexAuthenticator(),
-		sdkAuth.NewClaudeAuthenticator(),
-		sdkAuth.NewAntigravityAuthenticator(),
-		sdkAuth.NewKimiAuthenticator(),
-		sdkAuth.NewKimiAIAuthenticator(),
-		sdkAuth.NewKimiAIDotAuthenticator(),
-		sdkAuth.NewXAIAuthenticator(),
-		sdkAuth.NewGitLabAuthenticator(),
-		sdkAuth.NewDevinAuthenticator(),
-		sdkAuth.NewMetaAuthenticator(),
-		sdkAuth.NewGoogleUltraAuthenticator(),
-	)
+	manager := sdkAuth.NewDefaultManager(sdkAuth.GetTokenStore())
+	manager.Register(sdkAuth.NewGitLabAuthenticator())
+	return manager
 }
 
 func (s *Service) ensureAuthUpdateQueue(ctx context.Context) {

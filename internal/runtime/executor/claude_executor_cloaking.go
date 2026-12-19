@@ -414,9 +414,62 @@ func isLowerHexString(value string, length int) bool {
 	return true
 }
 
-// rewriteClaudeBillingHeaderVersionDoc aligns an existing x-anthropic-billing-header
-// block's cc_version and fingerprint with targetVersion when stabilize-device-profile
-// pins a confirmed native client to a different software version.
+// rewriteClaudeBillingHeaderIdentityDoc aligns billing identity with the stabilized
+// device profile while preserving already signed headers on unsigned paths.
+func rewriteClaudeBillingHeaderIdentityDoc(doc *ojson.Doc, profile helps.ClaudeDeviceProfile, allowSignedRewrite bool) error {
+	if !allowSignedRewrite {
+		system := doc.Get("system")
+		if system.IsArray() {
+			if claudeBillingRawHasCCHDigits(doc.Get("system.0.text").Raw) || claudeBillingRawHasCCHDigits(doc.Get("system.0.text").String()) {
+				return nil
+			}
+		} else if system.Type == ojson.String && (claudeBillingRawHasCCHDigits(system.Raw) || claudeBillingRawHasCCHDigits(system.String())) {
+			return nil
+		}
+	}
+	entrypoint := profile.Entrypoint()
+	if errRewrite := rewriteClaudeBillingHeaderVersionDoc(doc, profile.Version(), allowSignedRewrite); errRewrite != nil {
+		return errRewrite
+	}
+	if entrypoint == "" {
+		return nil
+	}
+	billing := doc.Get("system.0.text").String()
+	if billing == "" {
+		billing = doc.Get("system").String()
+	}
+	if !strings.HasPrefix(billing, "x-anthropic-billing-header:") {
+		return nil
+	}
+	const marker = "cc_entrypoint="
+	start := strings.Index(billing, marker)
+	if start < 0 {
+		return nil
+	}
+	start += len(marker)
+	end := start
+	for end < len(billing) && billing[end] != ';' && billing[end] != ' ' && billing[end] != '\t' {
+		end++
+	}
+	if strings.TrimSpace(billing[start:end]) == entrypoint {
+		return nil
+	}
+	systemPath := "system.0.text"
+	if doc.Get(systemPath).Type != ojson.String {
+		systemPath = "system"
+	}
+	updatedBilling := billing[:start] + entrypoint + billing[end:]
+	if existingOrigin := extractClaudeBillingTagValue(updatedBilling, "cc_turn_origin"); existingOrigin != "" && claudeTurnOriginForEntrypoint(entrypoint) != existingOrigin {
+		updatedBilling = rewriteClaudeBillingTag(updatedBilling, "cc_turn_origin", claudeTurnOriginForEntrypoint(entrypoint))
+	}
+	if errSet := doc.Set(systemPath, updatedBilling); errSet != nil {
+		return fmt.Errorf("rewrite Claude billing header entrypoint: %w", errSet)
+	}
+	return nil
+}
+
+// rewriteClaudeBillingHeaderVersionDoc aligns an existing billing block's
+// version and fingerprint with targetVersion when device stabilization applies.
 func rewriteClaudeBillingHeaderVersionDoc(doc *ojson.Doc, targetVersion string, allowSignedRewrite bool) error {
 	if doc == nil || strings.TrimSpace(targetVersion) == "" {
 		return nil
@@ -852,6 +905,20 @@ func claudeCCHFallbackBillingHeaderDoc(ctx context.Context, cfg *config.Config, 
 	)
 }
 
+func rewriteClaudeBillingTag(billingText, key, value string) string {
+	needle := key + "="
+	start := strings.Index(billingText, needle)
+	if start < 0 {
+		return billingText
+	}
+	start += len(needle)
+	end := strings.IndexByte(billingText[start:], ';')
+	if end < 0 {
+		end = len(billingText) - start
+	}
+	return billingText[:start] + value + billingText[start+end:]
+}
+
 func extractClaudeBillingTagValue(billingText, key string) string {
 	if !strings.HasPrefix(billingText, "x-anthropic-billing-header:") || key == "" {
 		return ""
@@ -945,7 +1012,7 @@ func completeClaudePassthroughBillingTurnFieldsDoc(
 	if !isSubagent {
 		billingEntrypoint := extractClaudeBillingTagValue(updated, "cc_entrypoint")
 		if billingEntrypoint == "" {
-			billingEntrypoint = defaultEntrypoint
+			billingEntrypoint = strings.TrimSpace(defaultEntrypoint)
 		}
 		appendTag("cc_turn_origin", claudeTurnOriginForEntrypoint(billingEntrypoint))
 		if extractClaudeBillingTagValue(updated, "cc_prompt_id") != "" {
@@ -1250,12 +1317,12 @@ Report what actually happened, not what you intended. When you say something is 
 
 func checkSystemInstructionsWithMode(payload []byte, strictMode bool, keepCallerSystemTopLevel ...bool) []byte {
 	keepAtTopLevel := len(keepCallerSystemTopLevel) > 0 && keepCallerSystemTopLevel[0]
-	return checkSystemInstructionsWithSigningMode(payload, strictMode, false, "2.1.321", "cli", "", keepAtTopLevel)
+	return checkSystemInstructionsWithSigningMode(payload, strictMode, false, "2.1.351", "cli", "", keepAtTopLevel)
 }
 
 func checkSystemInstructionsWithModeDoc(doc *ojson.Doc, strictMode bool, keepCallerSystemTopLevel ...bool) bool {
 	keepAtTopLevel := len(keepCallerSystemTopLevel) > 0 && keepCallerSystemTopLevel[0]
-	return checkSystemInstructionsWithSigningModeDoc(doc, strictMode, false, "2.1.321", "cli", "", keepAtTopLevel)
+	return checkSystemInstructionsWithSigningModeDoc(doc, strictMode, false, "2.1.351", "cli", "", keepAtTopLevel)
 }
 
 // checkSystemInstructionsWithSigningMode keeps the top-level system in Claude
@@ -2098,6 +2165,50 @@ func isClaudeSystemDirectiveMessage(message ojson.Result) bool {
 		content.IsArray() && len(content.Array()) == 0
 }
 
+func isClaudeSystemToolChangeMessage(message ojson.Result) bool {
+	if message.Get("role").String() != "system" {
+		return false
+	}
+	content := message.Get("content")
+	if !content.IsArray() {
+		return false
+	}
+	parts := content.Array()
+	if len(parts) == 0 {
+		return false
+	}
+	for _, part := range parts {
+		switch part.Get("type").String() {
+		case "tool_addition", "tool_removal":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func claudeMidConversationSystemMessagesAtEndBlocks(messageBlocks []ojson.Result, firstUserIdx int) bool {
+	insertAt := claudeLeadingUserRunEnd(messageBlocks, firstUserIdx)
+	if insertAt == len(messageBlocks) || insertAt > firstUserIdx+1 {
+		return true
+	}
+	// Pure tool-change system turns (tool_addition/tool_removal) appended after
+	// the leading user run must not force caller system blocks out of top-level
+	// system[] and break the cached prefix on first-party API keys.
+	idx := insertAt
+	for idx < len(messageBlocks) {
+		msg := messageBlocks[idx]
+		if msg.Get("role").String() == "user" {
+			return true
+		}
+		if !isClaudeSystemToolChangeMessage(msg) && !isClaudeSystemDirectiveMessage(msg) {
+			return false
+		}
+		idx++
+	}
+	return true
+}
+
 func claudeMidConversationSystemMessagesAtEnd(payload []byte) bool {
 	firstUserIdx := firstClaudeUserMessageIndex(payload)
 	if firstUserIdx < 0 {
@@ -2108,9 +2219,7 @@ func claudeMidConversationSystemMessagesAtEnd(payload []byte) bool {
 	if !messages.IsArray() {
 		return false
 	}
-	messageBlocks := messages.Array()
-	insertAt := claudeLeadingUserRunEnd(messageBlocks, firstUserIdx)
-	return insertAt == len(messageBlocks) || insertAt > firstUserIdx+1
+	return claudeMidConversationSystemMessagesAtEndBlocks(messages.Array(), firstUserIdx)
 }
 
 func claudeMidConversationSystemMessagesAtEndDoc(doc *ojson.Doc) bool {
@@ -2126,9 +2235,7 @@ func claudeMidConversationSystemMessagesAtEndDoc(doc *ojson.Doc) bool {
 	if !messages.IsArray() {
 		return false
 	}
-	messageBlocks := messages.Array()
-	insertAt := claudeLeadingUserRunEnd(messageBlocks, firstUserIdx)
-	return insertAt == len(messageBlocks) || insertAt > firstUserIdx+1
+	return claudeMidConversationSystemMessagesAtEndBlocks(messages.Array(), firstUserIdx)
 }
 
 func insertClaudeMidConversationSystemMessages(payload []byte, texts []string) []byte {
@@ -2166,7 +2273,7 @@ func insertClaudeMidConversationSystemBlocksDoc(doc *ojson.Doc, blocks []forward
 		matches := true
 		for idx, block := range blocks {
 			message := messageBlocks[insertAt+idx]
-			if message.Get("role").String() != "system" || claudeMessageContentText(message.Get("content")) != block.Text {
+			if !claudeMidSystemMessageMatchesForwardedBlock(message, block, isExplicit) {
 				matches = false
 				break
 			}
@@ -2256,6 +2363,49 @@ func claudeMidConversationSystemRelocationInvertsTTLDoc(
 		}
 	}
 	return false
+}
+
+func claudeMidSystemMessageMatchesForwardedBlock(message ojson.Result, block forwardedClaudeSystemPromptBlock, isExplicit bool) bool {
+	if message.Get("role").String() != "system" || claudeMessageContentText(message.Get("content")) != block.Text {
+		return false
+	}
+	gotCC, gotHasCC := claudeMessageLastCacheControl(message.Get("content"))
+	if block.RawCC != "" {
+		if !gotHasCC {
+			return false
+		}
+		wantCC := ojson.Parse(block.RawCC)
+		if gotCC.Raw == wantCC.Raw {
+			return true
+		}
+		return len(gotCC.Map()) == len(wantCC.Map()) &&
+			gotCC.Get("type").String() == wantCC.Get("type").String() &&
+			strings.TrimSpace(gotCC.Get("ttl").String()) == strings.TrimSpace(wantCC.Get("ttl").String()) &&
+			strings.TrimSpace(gotCC.Get("scope").String()) == strings.TrimSpace(wantCC.Get("scope").String())
+	}
+	if !isExplicit {
+		if !gotHasCC {
+			return false
+		}
+		return gotCC.Get("type").String() == claudeCodeCacheControl.Type &&
+			strings.TrimSpace(gotCC.Get("ttl").String()) == strings.TrimSpace(claudeCodeCacheControl.TTL) &&
+			strings.TrimSpace(gotCC.Get("scope").String()) == ""
+	}
+	return !gotHasCC
+}
+
+func claudeMessageLastCacheControl(content ojson.Result) (ojson.Result, bool) {
+	if !content.IsArray() {
+		return ojson.Result{}, false
+	}
+	blocks := content.Array()
+	for i := len(blocks) - 1; i >= 0; i-- {
+		cc := blocks[i].Get("cache_control")
+		if isValidClaudeCacheControl(cc) {
+			return cc, true
+		}
+	}
+	return ojson.Result{}, false
 }
 
 func claudeMessageContentText(content ojson.Result) string {

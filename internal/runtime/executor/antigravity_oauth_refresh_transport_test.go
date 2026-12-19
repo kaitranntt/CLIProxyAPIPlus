@@ -256,7 +256,7 @@ func TestAntigravityRefreshTokenSingleFlightAlignsUserAgentOnHTTP11Server(t *tes
 	exec := NewAntigravityExecutor(&config.Config{})
 	auth := &cliproxyauth.Auth{ID: "oauth-refresh-h1-server"}
 
-	if _, errRefresh := exec.refreshTokenSingleFlightWithClient(ctx, auth, "refresh-token-h1", "test-client-id", "test-client-secret"); errRefresh != nil {
+	if _, errRefresh := exec.refreshTokenSingleFlight(ctx, auth, "refresh-token-h1"); errRefresh != nil {
 		t.Fatalf("refreshTokenSingleFlight() error = %v", errRefresh)
 	}
 
@@ -300,7 +300,7 @@ func TestAntigravityRefreshTokenSingleFlightHTTP11NoALPNViaCONNECTProxy(t *testi
 		ProxyURL: proxySrv.URL,
 	}
 
-	if _, errRefresh := exec.refreshTokenSingleFlightWithClient(context.Background(), auth, "refresh-token-proxy", "test-client-id", "test-client-secret"); errRefresh != nil {
+	if _, errRefresh := exec.refreshTokenSingleFlight(context.Background(), auth, "refresh-token-proxy"); errRefresh != nil {
 		t.Fatalf("refreshTokenSingleFlight() error = %v", errRefresh)
 	}
 
@@ -350,10 +350,10 @@ func TestAntigravityRefreshTokenSingleFlightIsolatesDirectCredentialsAndClosesId
 	authA := &cliproxyauth.Auth{ID: "oauth-direct-a"}
 	authB := &cliproxyauth.Auth{ID: "oauth-direct-b"}
 
-	if _, errA := exec.refreshTokenSingleFlightWithClient(context.Background(), authA, "refresh-a", "test-client-id", "test-client-secret"); errA != nil {
+	if _, errA := exec.refreshTokenSingleFlight(context.Background(), authA, "refresh-a"); errA != nil {
 		t.Fatalf("refreshTokenSingleFlight(authA) error = %v", errA)
 	}
-	if _, errB := exec.refreshTokenSingleFlightWithClient(context.Background(), authB, "refresh-b", "test-client-id", "test-client-secret"); errB != nil {
+	if _, errB := exec.refreshTokenSingleFlight(context.Background(), authB, "refresh-b"); errB != nil {
 		t.Fatalf("refreshTokenSingleFlight(authB) error = %v", errB)
 	}
 
@@ -419,7 +419,7 @@ func TestAntigravityRefreshTokenSingleFlightDecoratorSeesHTTP11NoALPNAndCloudCod
 
 	exec := NewAntigravityExecutor(&config.Config{})
 	auth := &cliproxyauth.Auth{ID: "oauth-decorator-check"}
-	if _, errRefresh := exec.refreshTokenSingleFlightWithClient(ctx, auth, "refresh-decorator", "test-client-id", "test-client-secret"); errRefresh != nil {
+	if _, errRefresh := exec.refreshTokenSingleFlight(ctx, auth, "refresh-decorator"); errRefresh != nil {
 		t.Fatalf("refreshTokenSingleFlight() error = %v", errRefresh)
 	}
 
@@ -531,10 +531,10 @@ func TestAntigravityRefreshTokenSingleFlightIsolatesConfiguredHTTP2BaseTransport
 	authA := &cliproxyauth.Auth{ID: "oauth-xnet-h2-a"}
 	authB := &cliproxyauth.Auth{ID: "oauth-xnet-h2-b"}
 
-	if _, errA := exec.refreshTokenSingleFlightWithClient(ctx, authA, "refresh-xnet-a", "test-client-id", "test-client-secret"); errA != nil {
+	if _, errA := exec.refreshTokenSingleFlight(ctx, authA, "refresh-xnet-a"); errA != nil {
 		t.Fatalf("refreshTokenSingleFlight(authA) error = %v", errA)
 	}
-	if _, errB := exec.refreshTokenSingleFlightWithClient(ctx, authB, "refresh-xnet-b", "test-client-id", "test-client-secret"); errB != nil {
+	if _, errB := exec.refreshTokenSingleFlight(ctx, authB, "refresh-xnet-b"); errB != nil {
 		t.Fatalf("refreshTokenSingleFlight(authB) error = %v", errB)
 	}
 
@@ -718,7 +718,7 @@ func TestAntigravityRefreshTokenSingleFlightSOCKS5CancellationClosesProxyConn(t 
 
 			reqDone := make(chan error, 1)
 			go func() {
-				_, errRefresh := exec.refreshTokenSingleFlightWithClient(ctx, auth, "refresh-token", "test-client-id", "test-client-secret")
+				_, errRefresh := exec.refreshTokenSingleFlight(ctx, auth, "refresh-token")
 				reqDone <- errRefresh
 			}()
 

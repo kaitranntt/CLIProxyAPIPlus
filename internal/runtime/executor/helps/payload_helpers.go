@@ -240,15 +240,17 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 			candidates = payloadModelCandidates(model, requestedModel, sourceModelIDs...)
 		}
 	}
-	deferCodexIntNorm := IsCodexUserAgent(headers) &&
+	extraCodexUAs := codexExtraUserAgents(cfg)
+	deferCodexIntNorm := IsCodexUserAgent(headers, extraCodexUAs...) &&
 		isCopilotModelSensitiveCodexIntNorm(targetExecutor, protocol) &&
 		root == "" &&
 		hasPayloadRules &&
 		len(candidates) > 0 &&
 		payloadRulesMayWriteModel(rules, protocol, fromProtocol, headers, candidates, root, modelPath)
-	if !deferCodexIntNorm && IsCodexUserAgent(headers) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, protocol, model) {
+	if !deferCodexIntNorm && IsCodexUserAgent(headers, extraCodexUAs...) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, protocol, model) {
 		if NormalizeCodexToolIntegerTypesDocWithOptions(doc, headers, CodexToolIntegerNormalizationOptions{
 			ResolveToolName: hooks.resolveCodexToolName,
+			ExtraUserAgents: extraCodexUAs,
 		}) {
 			mutated = true
 		}
@@ -345,6 +347,7 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 							return userTouchedPayloadPath(userWrittenPaths, typePath)
 						},
 						ResolveToolName: hooks.resolveCodexToolName,
+						ExtraUserAgents: extraCodexUAs,
 						OnChange: func(typePath, previousRaw string) {
 							if normalizedSlots == nil {
 								normalizedSlots = make(map[string]string)
@@ -713,10 +716,10 @@ func codexConfiguredPayloadIncompatibleWithAutoImageGenDoc(doc *ojson.Doc, root,
 		configuredModel = strings.TrimSpace(fallbackModel)
 	}
 	modelName := strings.TrimSpace(thinking.ParseSuffix(configuredModel).ModelName)
-	if CodexResponsesLiteRequestForAuthDoc(doc, modelName, auth, headers) {
+	if CodexModelSkipsAutoImageGeneration(modelName) {
 		return true
 	}
-	if strings.HasSuffix(strings.ToLower(modelName), "spark") {
+	if CodexResponsesLiteRequestForAuthDoc(doc, modelName, auth, headers) {
 		return true
 	}
 	return CodexModelUsesResponsesLite(modelName) && CodexRequestHasReasoningForHostedImageDoc(doc, configuredModel)
