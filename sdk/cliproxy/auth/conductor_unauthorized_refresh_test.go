@@ -85,8 +85,9 @@ func (e *unauthorizedRefreshExecutor) ExecuteStream(_ context.Context, auth *Aut
 		}
 	}
 	if chunkErr != nil {
-		ch := make(chan cliproxyexecutor.StreamChunk, 2)
+		ch := make(chan cliproxyexecutor.StreamChunk, 3)
 		ch <- cliproxyexecutor.StreamChunk{Payload: []byte(`data: {"type":"response.created"}` + "\n\n")}
+		ch <- cliproxyexecutor.StreamChunk{Payload: []byte(`data: {"type":"response.output_text.delta","delta":"partial"}` + "\n\n")}
 		ch <- cliproxyexecutor.StreamChunk{Err: chunkErr}
 		close(ch)
 		return &cliproxyexecutor.StreamResult{Headers: http.Header{"X-Auth": {auth.ID}}, Chunks: ch}, nil
@@ -1086,6 +1087,7 @@ func TestManager_CodexTerminalRenewalRecoveryLifecycle_Issue5783(t *testing.T) {
 		t.Fatal("HTTP 200 stream without terminal completion must not mark InferenceVerified=true")
 	}
 	_, _, _ = m.ResetQuota(ctx, primary.ID)
+	clearTestAuthTransientCooldown(m, primary.ID, backup.ID)
 
 	// A stream that closes cleanly at EOF after response.created without a completion event must NOT verify inference.
 	executor.mu.Lock()
@@ -1106,6 +1108,7 @@ func TestManager_CodexTerminalRenewalRecoveryLifecycle_Issue5783(t *testing.T) {
 	if _, _, errReset := m.ResetQuota(ctx, primary.ID); errReset != nil {
 		t.Fatalf("ResetQuota after incomplete EOF: %v", errReset)
 	}
+	clearTestAuthTransientCooldown(m, primary.ID, backup.ID)
 
 	// A stream where delta text contains "response.completed" or finish_reason is null must NOT verify inference.
 	for _, falsePositiveChunk := range [][]byte{
@@ -1143,6 +1146,7 @@ func TestManager_CodexTerminalRenewalRecoveryLifecycle_Issue5783(t *testing.T) {
 	if _, _, errReset := m.ResetQuota(ctx, primary.ID); errReset != nil {
 		t.Fatalf("ResetQuota after incomplete verification: %v", errReset)
 	}
+	clearTestAuthTransientCooldown(m, primary.ID, backup.ID)
 
 	// Operator-triggered VerifyInference pins to primary, uses an isolated session and a minimal 16-token (Codex floor) prompt, and marks InferenceVerified = true upon response.completed.
 	executor.mu.Lock()
@@ -1186,6 +1190,41 @@ func TestManager_CodexTerminalRenewalRecoveryLifecycle_Issue5783(t *testing.T) {
 	if !afterRenewal.RenewalVerified || afterRenewal.RenewalStateAt(now) != RenewalStateRenewalVerified || afterRenewal.RecoveryStageAt(now) != RecoveryStageRenewalVerified {
 		t.Fatalf("expected RenewalVerified=true after successful refresh, got verified=%v renewal_state=%q stage=%q",
 			afterRenewal.RenewalVerified, afterRenewal.RenewalStateAt(now), afterRenewal.RecoveryStageAt(now))
+	}
+}
+
+func clearTestAuthTransientCooldown(m *Manager, authIDs ...string) {
+	if m == nil {
+		return
+	}
+	now := time.Now()
+	var snapshots []*Auth
+	m.mu.Lock()
+	for _, id := range authIDs {
+		auth := m.auths[id]
+		if auth == nil {
+			continue
+		}
+		for _, state := range auth.ModelStates {
+			if state != nil {
+				resetModelState(state, now)
+			}
+		}
+		clearCooldownStateForAuth(auth, now)
+		if !auth.Disabled && auth.Status != StatusDisabled {
+			auth.LastError = nil
+			auth.StatusMessage = ""
+			auth.Status = StatusActive
+			auth.Unavailable = false
+		}
+		auth.Generation++
+		snapshots = append(snapshots, auth.Clone())
+	}
+	m.mu.Unlock()
+	if m.scheduler != nil {
+		for _, snap := range snapshots {
+			m.scheduler.upsertAuth(snap)
+		}
 	}
 }
 
