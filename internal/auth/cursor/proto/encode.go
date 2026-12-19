@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	log "github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -100,6 +101,30 @@ func EncodeHeartbeat() []byte {
 	acm := newMsg("AgentClientMessage")
 	setMsg(acm, "client_heartbeat", hb)
 	return marshal(acm)
+}
+
+// EncodeWebSearchApproval authorizes only the requested Cursor web search.
+func EncodeWebSearchApproval(queryID uint32) []byte {
+	search := newMsg("WebSearchRequestResponse")
+	search.Mutable(field(search, "approved"))
+	response := newMsg("InteractionResponse")
+	setUint32(response, "id", queryID)
+	setMsg(response, "web_search_request_response", search)
+	client := newMsg("AgentClientMessage")
+	setMsg(client, "interaction_response", response)
+	return marshal(client)
+}
+
+// EncodeWebFetchRejection denies URL access even if Cursor requests skip_approval.
+func EncodeWebFetchRejection(queryID uint32) []byte {
+	rejected := appendField(nil, 1, []byte("Web fetch is unavailable. Use the client-provided tools instead."))
+	fetch := appendField(nil, 2, rejected) // WebFetchRequestResponse.rejected
+	response := newMsg("InteractionResponse")
+	setUint32(response, "id", queryID)
+	response.SetUnknown(appendField(nil, IR_WebFetchResponse, fetch))
+	client := newMsg("AgentClientMessage")
+	setMsg(client, "interaction_response", response)
+	return marshal(client)
 }
 
 // EncodeRunRequest builds a full AgentClientMessage wrapping an AgentRunRequest.
@@ -222,15 +247,7 @@ func EncodeRunRequest(p *RunRequestParams) []byte {
 		toolsField := field(mcpTools, "mcp_tools")
 		toolsList := mcpTools.Mutable(toolsField).List()
 		for _, tool := range p.McpTools {
-			td := newMsg("McpToolDefinition")
-			setStr(td, "name", tool.Name)
-			setStr(td, "description", tool.Description)
-			if len(tool.InputSchema) > 0 {
-				setBytes(td, "input_schema", jsonToProtobufValueBytes(tool.InputSchema))
-			}
-			setStr(td, "provider_identifier", "proxy")
-			setStr(td, "tool_name", tool.Name)
-			toolsList.Append(protoreflect.ValueOfMessage(td.ProtoReflect()))
+			toolsList.Append(protoreflect.ValueOfMessage(mcpToolDefinition(tool)))
 		}
 		setMsg(arr, "mcp_tools", mcpTools)
 	}
@@ -284,15 +301,7 @@ func encodeRunRequestWithCheckpoint(p *RunRequestParams) []byte {
 		toolsField := field(mcpTools, "mcp_tools")
 		toolsList := mcpTools.Mutable(toolsField).List()
 		for _, tool := range p.McpTools {
-			td := newMsg("McpToolDefinition")
-			setStr(td, "name", tool.Name)
-			setStr(td, "description", tool.Description)
-			if len(tool.InputSchema) > 0 {
-				setBytes(td, "input_schema", jsonToProtobufValueBytes(tool.InputSchema))
-			}
-			setStr(td, "provider_identifier", "proxy")
-			setStr(td, "tool_name", tool.Name)
-			toolsList.Append(protoreflect.ValueOfMessage(td.ProtoReflect()))
+			toolsList.Append(protoreflect.ValueOfMessage(mcpToolDefinition(tool)))
 		}
 		mcpToolsBytes = marshal(mcpTools)
 	}
@@ -344,15 +353,7 @@ func EncodeResumeRequest(p *ResumeRequestParams) []byte {
 		toolsField := field(rc, "tools")
 		toolsList := rc.Mutable(toolsField).List()
 		for _, tool := range p.McpTools {
-			td := newMsg("McpToolDefinition")
-			setStr(td, "name", tool.Name)
-			setStr(td, "description", tool.Description)
-			if len(tool.InputSchema) > 0 {
-				setBytes(td, "input_schema", jsonToProtobufValueBytes(tool.InputSchema))
-			}
-			setStr(td, "provider_identifier", "proxy")
-			setStr(td, "tool_name", tool.Name)
-			toolsList.Append(protoreflect.ValueOfMessage(td.ProtoReflect()))
+			toolsList.Append(protoreflect.ValueOfMessage(mcpToolDefinition(tool)))
 		}
 	}
 
@@ -382,15 +383,7 @@ func EncodeResumeRequest(p *ResumeRequestParams) []byte {
 		toolsField := field(mcpTools, "mcp_tools")
 		toolsList := mcpTools.Mutable(toolsField).List()
 		for _, tool := range p.McpTools {
-			td := newMsg("McpToolDefinition")
-			setStr(td, "name", tool.Name)
-			setStr(td, "description", tool.Description)
-			if len(tool.InputSchema) > 0 {
-				setBytes(td, "input_schema", jsonToProtobufValueBytes(tool.InputSchema))
-			}
-			setStr(td, "provider_identifier", "proxy")
-			setStr(td, "tool_name", tool.Name)
-			toolsList.Append(protoreflect.ValueOfMessage(td.ProtoReflect()))
+			toolsList.Append(protoreflect.ValueOfMessage(mcpToolDefinition(tool)))
 		}
 		setMsg(arr, "mcp_tools", mcpTools)
 	}
@@ -432,6 +425,18 @@ func EncodeKvSetBlobResult(kvId uint32) []byte {
 	return marshal(acm)
 }
 
+const mcpProvider = "proxy"
+
+func mcpToolDefinition(tool McpToolDef) *dynamicpb.Message {
+	td := newMsg("McpToolDefinition")
+	setStr(td, "name", tool.Name)
+	setStr(td, "description", tool.Description)
+	setBytes(td, "input_schema", jsonToProtobufValueBytes(tool.InputSchema))
+	setStr(td, "provider_identifier", mcpProvider)
+	setStr(td, "tool_name", tool.Name)
+	return td
+}
+
 // --- Exec response encoders ---
 // Mirrors handleExecMessage() and sendExec() in cursor-fetch.ts
 
@@ -443,15 +448,7 @@ func EncodeExecRequestContextResult(execMsgId uint32, execId string, tools []Mcp
 		toolsField := field(rc, "tools")
 		toolsList := rc.Mutable(toolsField).List()
 		for _, tool := range tools {
-			td := newMsg("McpToolDefinition")
-			setStr(td, "name", tool.Name)
-			setStr(td, "description", tool.Description)
-			if len(tool.InputSchema) > 0 {
-				setBytes(td, "input_schema", jsonToProtobufValueBytes(tool.InputSchema))
-			}
-			setStr(td, "provider_identifier", "proxy")
-			setStr(td, "tool_name", tool.Name)
-			toolsList.Append(protoreflect.ValueOfMessage(td.ProtoReflect()))
+			toolsList.Append(protoreflect.ValueOfMessage(mcpToolDefinition(tool)))
 		}
 	}
 
@@ -464,6 +461,38 @@ func EncodeExecRequestContextResult(execMsgId uint32, execId string, tools []Mcp
 	setMsg(rcr, "success", rcs)
 
 	return encodeExecClientMsg(execMsgId, execId, "request_context_result", rcr)
+}
+
+func appendField(dst []byte, num protowire.Number, value []byte) []byte {
+	return protowire.AppendBytes(protowire.AppendTag(dst, num, protowire.BytesType), value)
+}
+
+// Some exec variants postdate the embedded descriptor but reuse existing result types.
+func encodeExecWireResult(execMsgId uint32, execId string, num protowire.Number, result []byte) []byte {
+	exec := protowire.AppendVarint(protowire.AppendTag(nil, ECM_Id, protowire.VarintType), uint64(execMsgId))
+	exec = appendField(exec, ECM_ExecId, []byte(execId))
+	exec = appendField(exec, num, result)
+	return appendField(nil, ACM_ExecClientMessage, exec)
+}
+
+// EncodeExecMcpStateResult reports only the proxy catalog. The embedded descriptor
+// predates exec field 36 and the JSON schema field on McpToolDefinition.
+func EncodeExecMcpStateResult(execMsgId uint32, execId string, serverIDs []string, tools []McpToolDef) []byte {
+	var success []byte
+	if len(serverIDs) == 0 || slices.Contains(serverIDs, mcpProvider) {
+		server := appendField(nil, 1, []byte(mcpProvider))   // name
+		server = appendField(server, 2, []byte(mcpProvider)) // identifier
+		for _, tool := range tools {
+			def := marshal(mcpToolDefinition(tool))
+			if len(tool.InputSchema) > 0 {
+				def = appendField(def, MTD_InputSchemaJson, tool.InputSchema)
+			}
+			server = appendField(server, 5, def)
+		}
+		server = appendField(server, 7, []byte("connected"))
+		success = appendField(nil, 1, server)
+	}
+	return encodeExecWireResult(execMsgId, execId, ECM_McpStateExecResult, appendField(nil, 1, success))
 }
 
 // EncodeExecMcpResult responds with MCP tool result.
@@ -499,23 +528,56 @@ func EncodeExecMcpError(execMsgId uint32, execId string, errMsg string) []byte {
 
 // --- Rejection encoders (mirror handleExecMessage rejections) ---
 
-func EncodeExecReadRejected(execMsgId uint32, execId string, path, reason string) []byte {
-	rej := newMsg("ReadRejected")
-	setStr(rej, "path", path)
-	setStr(rej, "reason", reason)
-	result := newMsg("ReadResult")
-	setMsg(result, "rejected", rej)
-	return encodeExecClientMsg(execMsgId, execId, "read_result", result)
+// EncodeNativeToolReply declines local execution. Non-native messages have no reply here.
+func EncodeNativeToolReply(msg *DecodedServerMessage) []byte {
+	const reason = "Tool not available in this environment. Use the MCP tools provided instead."
+	id, execID := msg.ExecMsgId, msg.ExecId
+	switch msg.Type {
+	case ServerMsgExecShellArgs:
+		return encodeShellRejected(msg, reason, ECM_ShellResult, "ShellResult")
+	case ServerMsgExecShellStream:
+		return encodeShellRejected(msg, reason, ECM_ShellStream, "ShellStream")
+	case ServerMsgExecBgShellSpawn:
+		return encodeShellRejected(msg, reason, ECM_BackgroundShellSpawnRes, "BackgroundShellSpawnResult")
+	case ServerMsgExecMiniSweAgentBash:
+		return encodeShellRejected(msg, reason, ECM_MiniSweAgentBashResult, "ShellResult")
+	case ServerMsgExecWriteShellStdin:
+		return EncodeExecWriteShellStdinError(id, execID, reason)
+	case ServerMsgExecReadArgs, ServerMsgExecRedactedRead:
+		rej := newMsg("ReadRejected")
+		setStr(rej, "path", msg.Path)
+		setStr(rej, "reason", reason)
+		result := newMsg("ReadResult")
+		setMsg(result, "rejected", rej)
+		if msg.Type == ServerMsgExecRedactedRead {
+			return encodeExecWireResult(id, execID, ECM_RedactedReadResult, marshal(result))
+		}
+		return encodeExecClientMsg(id, execID, "read_result", result)
+	case ServerMsgExecWriteArgs:
+		return EncodeExecWriteRejected(id, execID, msg.Path, reason)
+	case ServerMsgExecDeleteArgs:
+		return EncodeExecDeleteRejected(id, execID, msg.Path, reason)
+	case ServerMsgExecLsArgs:
+		return EncodeExecLsRejected(id, execID, msg.Path, reason)
+	case ServerMsgExecGrepArgs:
+		return EncodeExecGrepError(id, execID, reason)
+	case ServerMsgExecFetchArgs:
+		return EncodeExecFetchError(id, execID, msg.Url, reason)
+	case ServerMsgExecDiagnostics:
+		return EncodeExecDiagnosticsResult(id, execID)
+	default:
+		return nil
+	}
 }
 
-func EncodeExecShellRejected(execMsgId uint32, execId string, command, workDir, reason string) []byte {
+func encodeShellRejected(msg *DecodedServerMessage, reason string, num protowire.Number, resultType string) []byte {
 	rej := newMsg("ShellRejected")
-	setStr(rej, "command", command)
-	setStr(rej, "working_directory", workDir)
+	setStr(rej, "command", msg.Command)
+	setStr(rej, "working_directory", msg.WorkingDirectory)
 	setStr(rej, "reason", reason)
-	result := newMsg("ShellResult")
+	result := newMsg(resultType)
 	setMsg(result, "rejected", rej)
-	return encodeExecClientMsg(execMsgId, execId, "shell_result", result)
+	return encodeExecWireResult(msg.ExecMsgId, msg.ExecId, num, marshal(result))
 }
 
 func EncodeExecWriteRejected(execMsgId uint32, execId string, path, reason string) []byte {
@@ -565,16 +627,6 @@ func EncodeExecFetchError(execMsgId uint32, execId string, url, errMsg string) [
 func EncodeExecDiagnosticsResult(execMsgId uint32, execId string) []byte {
 	result := newMsg("DiagnosticsResult")
 	return encodeExecClientMsg(execMsgId, execId, "diagnostics_result", result)
-}
-
-func EncodeExecBackgroundShellSpawnRejected(execMsgId uint32, execId string, command, workDir, reason string) []byte {
-	rej := newMsg("ShellRejected")
-	setStr(rej, "command", command)
-	setStr(rej, "working_directory", workDir)
-	setStr(rej, "reason", reason)
-	result := newMsg("BackgroundShellSpawnResult")
-	setMsg(result, "rejected", rej)
-	return encodeExecClientMsg(execMsgId, execId, "background_shell_spawn_result", result)
 }
 
 func EncodeExecWriteShellStdinError(execMsgId uint32, execId string, errMsg string) []byte {

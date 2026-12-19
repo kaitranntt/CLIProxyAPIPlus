@@ -23,6 +23,12 @@ const (
 	ASM_InteractionQuery         = 7 // InteractionQuery
 )
 
+// These query and response variants are newer than the embedded descriptor.
+const (
+	IQ_WebFetchRequest  = 9
+	IR_WebFetchResponse = 9
+)
+
 // AgentRunRequest (msg 91)
 const (
 	ARR_ConversationState = 1 // ConversationStateStructure
@@ -95,6 +101,7 @@ const (
 	MTD_InputSchema        = 3 // bytes
 	MTD_ProviderIdentifier = 4 // string
 	MTD_ToolName           = 5 // string
+	MTD_InputSchemaJson    = 6 // string
 )
 
 // ConversationTurnStructure (msg 70) oneof "turn"
@@ -185,6 +192,9 @@ const (
 	ESM_BackgroundShellSpawn = 16 // BackgroundShellSpawnArgs
 	ESM_FetchArgs            = 20 // FetchArgs
 	ESM_WriteShellStdinArgs  = 23 // WriteShellStdinArgs
+	ESM_RedactedReadArgs     = 29 // ReadArgs
+	ESM_McpStateExecArgs     = 36
+	ESM_MiniSweAgentBashArgs = 52 // ShellArgs
 )
 
 // ExecClientMessage
@@ -205,6 +215,9 @@ const (
 	ECM_BackgroundShellSpawnRes = 16
 	ECM_FetchResult             = 20
 	ECM_WriteShellStdinResult   = 23
+	ECM_RedactedReadResult      = 29
+	ECM_McpStateExecResult      = 36
+	ECM_MiniSweAgentBashResult  = 55
 )
 
 // McpArgs
@@ -273,11 +286,10 @@ const (
 // WriteShellStdinError: error=1
 
 // ReadResult oneof: success=1, error=2, rejected=3
-// ShellResult oneof: success=1 (+ various), rejected=?
 // The TS code uses specific result field numbers from the oneof:
 const (
 	RR_Rejected   = 3 // ReadResult.rejected
-	SR_Rejected   = 5 // ShellResult.rejected (from TS: ShellResult has success/various/rejected)
+	SR_Rejected   = 4 // ShellResult.rejected
 	WR_Rejected   = 5 // WriteResult.rejected
 	DR_Rejected   = 3 // DeleteResult.rejected
 	LR_Rejected   = 3 // LsResult.rejected

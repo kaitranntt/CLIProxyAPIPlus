@@ -84,7 +84,7 @@ type cursorFrameProcessor func(
 	blobStore map[string][]byte,
 	mcpTools []cursorproto.McpToolDef,
 	onText func(text string, isThinking bool),
-	onMcpExec func(exec pendingMcpExec),
+	mcp cursorMCPHandler,
 	toolResultCh <-chan []toolResultInfo,
 	tokenUsage *cursorTokenUsage,
 	onCheckpoint func(data []byte),
@@ -92,15 +92,16 @@ type cursorFrameProcessor func(
 
 type cursorSession struct {
 	stream         cursorStream
-	blobStore      map[string][]byte
-	mcpTools       []cursorproto.McpToolDef
 	pending        []pendingMcpExec
 	cancel         context.CancelFunc // cancels the session-scoped heartbeat (NOT tied to HTTP request)
 	createdAt      time.Time
-	authID         string                                                                // auth file ID that created this session (for multi-account isolation)
-	toolResultCh   chan []toolResultInfo                                                 // receives tool results from the next HTTP request
-	resumeOutCh    chan cliproxyexecutor.StreamChunk                                     // output channel for resumed response
-	switchOutput   func(ch chan cliproxyexecutor.StreamChunk, outputCtx context.Context) // switch output channel/request context
+	authID         string                            // auth file ID that created this session (for multi-account isolation)
+	toolResultCh   chan []toolResultInfo             // receives tool results from the next HTTP request
+	resumeOutCh    chan cliproxyexecutor.StreamChunk // output channel for resumed response
+	resumeMu       sync.Mutex
+	resumeCtx      context.Context
+	resumed        chan struct{}
+	stopCancel     func() bool
 	conversationID string
 	owner          *cursorStateOwner
 }
@@ -111,6 +112,21 @@ type pendingMcpExec struct {
 	ToolCallId string
 	ToolName   string
 	Args       string // JSON-encoded args
+}
+
+type cursorMCPHandler struct {
+	parallel bool
+	send     func(...pendingMcpExec)
+}
+
+func cursorAllowsParallelTools(payload, original []byte) bool {
+	for _, raw := range [][]byte{payload, original} {
+		if ojson.GetBytes(raw, "parallel_tool_calls").Type == ojson.False ||
+			ojson.GetBytes(raw, "tool_choice.disable_parallel_tool_use").Type == ojson.True {
+			return false
+		}
+	}
+	return true
 }
 
 // NewCursorExecutor constructs a new executor instance.
@@ -439,8 +455,7 @@ func (e *CursorExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	parsed := parseOpenAIRequest(payload)
 	sessionID := extractClaudeCodeSessionId(req.Payload)
 	conversationID := deriveConversationId(apiKeyFromContext(ctx), sessionID, parsed.SystemPrompt)
-	openAICompatible := isOpenAICompatibleSourceFormat(from)
-	if openAICompatible && len(parsed.ToolResults) > 0 {
+	if isOpenAICompatibleSourceFormat(from) && len(parsed.ToolResults) > 0 {
 		e.retireConversationState(conversationID)
 		log.Infof("cursor: using cold continuation for %d non-stream tool result(s)", len(parsed.ToolResults))
 		flattenConversationIntoUserText(parsed)
@@ -475,12 +490,6 @@ func (e *CursorExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	var toolCalls []pendingMcpExec
 	usage := &cursorTokenUsage{}
 	usage.setInputEstimate(len(payload))
-	var onMcpExec func(pendingMcpExec)
-	if openAICompatible {
-		onMcpExec = func(toolCall pendingMcpExec) {
-			toolCalls = append(toolCalls, toolCall)
-		}
-	}
 	if streamErr := e.processFrames(sessionCtx, stream, params.BlobStore, params.McpTools,
 		func(text string, isThinking bool) {
 			if isThinking {
@@ -489,7 +498,12 @@ func (e *CursorExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 				fullText.WriteString(text)
 			}
 		},
-		onMcpExec,
+		cursorMCPHandler{
+			parallel: cursorAllowsParallelTools(req.Payload, opts.OriginalRequest),
+			send: func(batch ...pendingMcpExec) {
+				toolCalls = append(toolCalls, batch...)
+			},
+		},
 		nil,
 		usage,
 		nil,
@@ -629,6 +643,16 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	if len(parsed.ToolResults) > 0 && !coldToolContinuation {
 		e.mu.Lock()
 		session, hasSession := e.sessions[sessionKey]
+		if hasSession && session.authID == authID && session.stream == nil && session.resumeOutCh != nil {
+			// A wrong result must not consume the only copy of a terminal error.
+			if _, err := matchCursorResults(session.pending, parsed.ToolResults); err != nil {
+				e.mu.Unlock()
+				return nil, err
+			}
+			delete(e.sessions, sessionKey)
+			e.mu.Unlock()
+			return &cliproxyexecutor.StreamResult{Chunks: session.resumeOutCh}, nil
+		}
 		if hasSession {
 			delete(e.sessions, sessionKey)
 		}
@@ -740,7 +764,8 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		stream.Close()
 		return nil, context.Canceled
 	}
-	go cursorH2Heartbeat(sessionCtx, stream)
+	heartbeatCtx, stopHeartbeat := context.WithCancel(sessionCtx)
+	go cursorH2Heartbeat(heartbeatCtx, stream)
 
 	chunks := make(chan cliproxyexecutor.StreamChunk, 64)
 	chatId := "chatcmpl-" + uuid.New().String()[:28]
@@ -756,32 +781,53 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		toolResultCh = make(chan []toolResultInfo, 1)
 	}
 
-	// Switchable output starts with the current HTTP response channel.
-	var outMu sync.Mutex
 	currentOut := chunks
-	currentOutputCtx := ctx
+	var currentSession *cursorSession
+	detachResume := func() {
+		if currentSession == nil {
+			return
+		}
+		currentSession.resumeMu.Lock()
+		if currentSession.stopCancel != nil {
+			currentSession.stopCancel()
+			currentSession.stopCancel = nil
+		}
+		currentSession.resumeMu.Unlock()
+	}
+	outputContext := func() (context.Context, <-chan struct{}) {
+		if currentSession == nil {
+			return ctx, nil
+		}
+		currentSession.resumeMu.Lock()
+		defer currentSession.resumeMu.Unlock()
+		if currentSession.resumeCtx == nil {
+			return sessionCtx, currentSession.resumed
+		}
+		return currentSession.resumeCtx, nil
+	}
 	closeCurrentOutput := func() {
-		outMu.Lock()
 		if currentOut != nil {
 			close(currentOut)
 			currentOut = nil
 		}
-		outMu.Unlock()
 	}
 
 	emitToOut := func(chunk cliproxyexecutor.StreamChunk) bool {
-		outMu.Lock()
-		defer outMu.Unlock()
 		if currentOut == nil {
 			return false
 		}
-		select {
-		case currentOut <- chunk:
-			return true
-		case <-currentOutputCtx.Done():
-			return false
-		case <-sessionCtx.Done():
-			return false
+		for {
+			outputCtx, resumed := outputContext()
+			select {
+			case currentOut <- chunk:
+				return true
+			case <-resumed:
+				continue
+			case <-outputCtx.Done():
+				return false
+			case <-sessionCtx.Done():
+				return false
+			}
 		}
 	}
 
@@ -796,7 +842,8 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		sseLine := []byte("data: " + openaiJSON + "\n")
 
 		if needsTranslate {
-			translated := sdktranslator.TranslateStream(ctx, to, from, req.Model, originalPayload, payload, sseLine, &streamParam)
+			outputCtx, _ := outputContext()
+			translated := sdktranslator.TranslateStream(outputCtx, to, from, req.Model, originalPayload, payload, sseLine, &streamParam)
 			for _, t := range translated {
 				emitToOut(cliproxyexecutor.StreamChunk{Payload: bytes.Clone(t)})
 			}
@@ -807,7 +854,8 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 
 	sendDoneSwitchable := func() {
 		if needsTranslate {
-			done := sdktranslator.TranslateStream(ctx, to, from, req.Model, originalPayload, payload, []byte("data: [DONE]\n"), &streamParam)
+			outputCtx, _ := outputContext()
+			done := sdktranslator.TranslateStream(outputCtx, to, from, req.Model, originalPayload, payload, []byte("data: [DONE]\n"), &streamParam)
 			for _, d := range done {
 				emitToOut(cliproxyexecutor.StreamChunk{Payload: bytes.Clone(d)})
 			}
@@ -840,10 +888,8 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	workerOwnsState = true
 	go func() {
 		defer e.releaseConversationStream(conversationId, streamOwner)
-		var resumeOutCh chan cliproxyexecutor.StreamChunk
-		_ = resumeOutCh
+		defer detachResume()
 		thinkingActive := false
-		toolCallIndex := 0
 		usage := &cursorTokenUsage{}
 		usage.setInputEstimate(len(payload))
 
@@ -871,23 +917,26 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			emitTextDelta,
 		)
 
-		streamErr := e.processFrames(sessionCtx, stream, params.BlobStore, params.McpTools,
-			streamCoalescer.push,
-			func(exec pendingMcpExec) {
+		mcp := cursorMCPHandler{
+			parallel: cursorAllowsParallelTools(req.Payload, opts.OriginalRequest),
+			send: func(batch ...pendingMcpExec) {
 				// Preserve ordering: all assistant text must reach the client
 				// before the tool-call boundary is emitted.
 				streamCoalescer.flush()
+				// Closing this HTTP turn must not cancel the next parked call.
+				detachResume()
 				thinkingActive = false
-				toolCallJSON := fmt.Sprintf(`{"tool_calls":[{"index":%d,"id":%s,"type":"function","function":{"name":%s,"arguments":%s}}]}`,
-					toolCallIndex, jsonString(exec.ToolCallId), jsonString(exec.ToolName), jsonString(exec.Args))
-				toolCallIndex++
-				sendChunkSwitchable(toolCallJSON, "")
+				for index, exec := range batch {
+					toolCallJSON := fmt.Sprintf(`{"tool_calls":[{"index":%d,"id":%s,"type":"function","function":{"name":%s,"arguments":%s}}]}`,
+						index, jsonString(exec.ToolCallId), jsonString(exec.ToolName), jsonString(exec.Args))
+					sendChunkSwitchable(toolCallJSON, "")
+				}
 				sendChunkSwitchable(`{}`, `"tool_calls"`)
 				sendDoneSwitchable()
 
 				if openAICompatible {
 					closeCurrentOutput()
-					log.Debugf("cursor: ended H2 stream after MCP tool call (tool=%s)", exec.ToolName)
+					log.Debugf("cursor: ended H2 stream after %d MCP tool calls", len(batch))
 					return
 				}
 
@@ -895,50 +944,32 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				// Channel closure lets the client submit its tool result immediately;
 				// that request must never observe an empty session map and cold-start.
 				resumeOut := make(chan cliproxyexecutor.StreamChunk, 64)
-				log.Debugf("cursor: saving session %s for MCP tool resume (tool=%s)", sessionKey, exec.ToolName)
-				outMu.Lock()
+				log.Debugf("cursor: saving session for %d MCP tool results", len(batch))
 				session := &cursorSession{
 					stream:       stream,
-					blobStore:    params.BlobStore,
-					mcpTools:     params.McpTools,
-					pending:      []pendingMcpExec{exec},
+					pending:      batch,
 					cancel:       sessionCancel,
 					createdAt:    time.Now(),
 					authID:       authID,
 					toolResultCh: toolResultCh, // reuse same channel across rounds
 					resumeOutCh:  resumeOut,
-					switchOutput: func(ch chan cliproxyexecutor.StreamChunk, outputCtx context.Context) {
-						outMu.Lock()
-						currentOut = ch
-						currentOutputCtx = outputCtx
-						streamParam = nil
-						chatId = "chatcmpl-" + uuid.New().String()[:28]
-						created = time.Now().Unix()
-						outMu.Unlock()
-					},
+					resumed:      make(chan struct{}),
 				}
 				if !e.publishConversationSession(conversationId, sessionKey, streamOwner, session, true) {
-					outMu.Unlock()
 					sessionCancel()
 					stream.Close()
 					return
 				}
-				resumeOutCh = resumeOut
-
-				// Publish and close under the output lock. An immediate resume can
-				// find the session, but switchOutput cannot replace currentOut until
-				// the original response has been closed.
-				if currentOut != nil {
-					close(currentOut)
-					currentOut = nil
-				}
-				outMu.Unlock()
-
-				// processH2SessionFrames will now block on toolResultCh (inline wait loop)
-				// while continuing to handle KV messages.
+				closeCurrentOutput()
+				currentOut = resumeOut
+				currentSession = session
+				streamParam = nil
+				chatId = "chatcmpl-" + uuid.New().String()[:28]
+				created = time.Now().Unix()
 			},
-			toolResultCh,
-			usage,
+		}
+		streamErr := e.processFrames(sessionCtx, stream, params.BlobStore, params.McpTools,
+			streamCoalescer.push, mcp, toolResultCh, usage,
 			func(cpData []byte) {
 				checkpoint := &savedCheckpoint{
 					data:      cpData,
@@ -953,6 +984,9 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				}
 			},
 		)
+		// Tear down the transport independently of a slow or parked reader.
+		stopHeartbeat()
+		stream.Close()
 		streamCoalescer.close()
 
 		// processH2SessionFrames returned — stream is done.
@@ -963,15 +997,20 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				log.Warnf("cursor: stream error after data sent (auth=%s conv=%s): %v", authID, conversationId, streamErr)
 				emitToOut(cliproxyexecutor.StreamChunk{Err: classifyCursorError(fmt.Errorf("cursor: stream interrupted after partial response: %w", streamErr))})
 				closeCurrentOutput()
+				e.mu.Lock()
+				if currentSession != nil && e.sessions[sessionKey] == currentSession {
+					currentSession.stream = nil
+					currentSession.owner = nil
+					currentSession.toolResultCh = nil
+				}
+				e.mu.Unlock()
 				sessionCancel()
-				stream.Close()
 				return
 			} else {
 				log.Warnf("cursor: stream error before data sent (auth=%s conv=%s): %v — signaling retry", authID, conversationId, streamErr)
 				streamErrCh <- streamErr
 				closeCurrentOutput()
 				sessionCancel()
-				stream.Close()
 				return
 			}
 		}
@@ -984,10 +1023,11 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		fr := `"stop"`
 		openaiJSON := fmt.Sprintf(`{"id":"%s","object":"chat.completion.chunk","created":%d,"model":"%s","choices":[{"index":0,"delta":{},"finish_reason":%s}],"usage":{"prompt_tokens":%d,"completion_tokens":%d,"total_tokens":%d}}`,
 			chatId, created, parsed.Model, fr, inputTok, outputTok, inputTok+outputTok)
-		usageReporter.Publish(ctx, helps.ParseOpenAIUsage([]byte(openaiJSON)))
+		outputCtx, _ := outputContext()
+		usageReporter.Publish(outputCtx, helps.ParseOpenAIUsage([]byte(openaiJSON)))
 		sseLine := []byte("data: " + openaiJSON + "\n")
 		if needsTranslate {
-			translated := sdktranslator.TranslateStream(ctx, to, from, req.Model, originalPayload, payload, sseLine, &streamParam)
+			translated := sdktranslator.TranslateStream(outputCtx, to, from, req.Model, originalPayload, payload, sseLine, &streamParam)
 			for _, t := range translated {
 				emitToOut(cliproxyexecutor.StreamChunk{Payload: bytes.Clone(t)})
 			}
@@ -1000,7 +1040,6 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		// Close whatever output channel is still active
 		closeCurrentOutput()
 		sessionCancel()
-		stream.Close()
 	}()
 
 	// Wait for either the first chunk or a pre-response error.
@@ -1016,7 +1055,6 @@ func (e *CursorExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		// No response was committed, so the request owns teardown. Without this
 		// branch a canceled client can leave ExecuteStream waiting forever while
 		// the detached Cursor session and heartbeat remain alive.
-		closeCurrentOutput()
 		sessionCancel()
 		stream.Close()
 		return nil, ctx.Err()
@@ -1068,42 +1106,81 @@ func (e *CursorExecutor) resumeWithToolResults(
 		restoreSession()
 		return nil, err
 	}
-	matchedPending := false
-	for _, result := range parsed.ToolResults {
-		for _, pending := range session.pending {
-			if result.ToolCallId == pending.ToolCallId {
-				matchedPending = true
-				break
-			}
-		}
-		if matchedPending {
-			break
-		}
-	}
-	if !matchedPending {
+	results, err := matchCursorResults(session.pending, parsed.ToolResults)
+	if err != nil {
 		restoreSession()
-		return nil, fmt.Errorf("cursor: tool results do not match any pending tool call")
+		return nil, err
+	}
+	if from == sdktranslator.FormatClaude {
+		// The OpenAI tool message used for translation has no Claude is_error field.
+		restoreClaudeToolErrors(results, originalPayload)
 	}
 
-	log.Debugf("cursor: resumeWithToolResults: switching output to resumeOutCh and injecting results")
-
-	// Switch the output channel BEFORE injecting results, so that when
-	// processH2SessionFrames unblocks and starts emitting text, it writes
-	// to the resumeOutCh which the new HTTP handler is reading from.
-	if session.switchOutput != nil {
-		session.switchOutput(session.resumeOutCh, ctx)
-	}
-
-	// Inject tool results — this unblocks the intentionally parked session.
+	session.resumeMu.Lock()
 	select {
-	case session.toolResultCh <- parsed.ToolResults:
+	case session.toolResultCh <- results:
+		session.resumeCtx = ctx
+		session.stopCancel = context.AfterFunc(ctx, session.cancel)
+		close(session.resumed)
+		session.resumeMu.Unlock()
 	case <-ctx.Done():
+		session.resumeMu.Unlock()
 		restoreSession()
 		return nil, ctx.Err()
+	default:
+		session.resumeMu.Unlock()
+		restoreSession()
+		return nil, fmt.Errorf("cursor: result handoff is not ready")
 	}
 
 	// Return the resumeOutCh for the new HTTP handler to read from
 	return &cliproxyexecutor.StreamResult{Chunks: session.resumeOutCh}, nil
+}
+
+func restoreClaudeToolErrors(results []toolResultInfo, payload []byte) {
+	byID := make(map[string]*toolResultInfo, len(results))
+	for i := range results {
+		byID[results[i].ToolCallId] = &results[i]
+	}
+	for _, message := range ojson.GetBytes(payload, "messages").Array() {
+		if message.Get("role").String() != "user" {
+			continue
+		}
+		for _, part := range message.Get("content").Array() {
+			if part.Get("type").String() != "tool_result" {
+				continue
+			}
+			if result := byID[part.Get("tool_use_id").String()]; result != nil {
+				result.IsError = part.Get("is_error").Type == ojson.True
+			}
+		}
+	}
+}
+
+// Clients may return results in completion order and replay earlier turns.
+// Validate the entire batch before transferring session ownership to the client.
+func matchCursorResults(calls []pendingMcpExec, history []toolResultInfo) ([]toolResultInfo, error) {
+	index := make(map[string]int, len(calls))
+	for i, call := range calls {
+		index[call.ToolCallId] = i
+	}
+	results := make([]toolResultInfo, len(calls))
+	for _, result := range history {
+		i, ok := index[result.ToolCallId]
+		if !ok {
+			continue
+		}
+		if results[i].ToolCallId != "" {
+			return nil, fmt.Errorf("cursor: duplicate result for pending tool call")
+		}
+		results[i] = result
+	}
+	for _, result := range results {
+		if result.ToolCallId == "" {
+			return nil, fmt.Errorf("cursor: tool results do not match all pending tool calls")
+		}
+	}
+	return results, nil
 }
 
 // --- H2Stream helpers ---
@@ -1129,6 +1206,9 @@ func cursorH2Heartbeat(ctx context.Context, stream cursorStream) {
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-stream.Done():
+			stream.Close()
 			return
 		case <-ticker.C:
 			hb := cursorproto.EncodeHeartbeat()
@@ -1332,13 +1412,78 @@ func processH2SessionFrames(
 	blobStore map[string][]byte,
 	mcpTools []cursorproto.McpToolDef,
 	onText func(text string, isThinking bool),
-	onMcpExec func(exec pendingMcpExec),
+	mcp cursorMCPHandler,
 	toolResultCh <-chan []toolResultInfo, // nil for no tool result injection; non-nil to wait for results
 	tokenUsage *cursorTokenUsage, // tracks accumulated token usage (may be nil)
 	onCheckpoint func(data []byte), // called when server sends conversation_checkpoint_update
 ) error {
 	var buf bytes.Buffer
-	rejectReason := "Tool not available in this environment. Use the MCP tools provided instead."
+	// Cursor can issue the same requests while a client MCP call is pending.
+	handleServerRequest := func(msg *cursorproto.DecodedServerMessage) error {
+		var reply []byte
+		switch msg.Type {
+		case cursorproto.ServerMsgCheckpoint:
+			if onCheckpoint != nil && len(msg.CheckpointData) > 0 {
+				onCheckpoint(msg.CheckpointData)
+			}
+		case cursorproto.ServerMsgKvGetBlob:
+			reply = cursorproto.EncodeKvGetBlobResult(msg.KvId, blobStore[cursorproto.BlobIdHex(msg.BlobId)])
+		case cursorproto.ServerMsgKvSetBlob:
+			blobStore[cursorproto.BlobIdHex(msg.BlobId)] = append([]byte(nil), msg.BlobData...)
+			reply = cursorproto.EncodeKvSetBlobResult(msg.KvId)
+		case cursorproto.ServerMsgWebSearchQuery:
+			reply = cursorproto.EncodeWebSearchApproval(msg.QueryID)
+		case cursorproto.ServerMsgWebFetchQuery:
+			reply = cursorproto.EncodeWebFetchRejection(msg.QueryID)
+		case cursorproto.ServerMsgExecRequestCtx:
+			reply = cursorproto.EncodeExecRequestContextResult(msg.ExecMsgId, msg.ExecId, mcpTools)
+		case cursorproto.ServerMsgExecMcpState:
+			reply = cursorproto.EncodeExecMcpStateResult(msg.ExecMsgId, msg.ExecId, msg.McpServerIDs, mcpTools)
+		default:
+			reply = cursorproto.EncodeNativeToolReply(msg)
+		}
+		if reply == nil {
+			return nil
+		}
+		return writeCursorReply(stream, reply)
+	}
+
+	// ToolRequestsListed can precede or follow execution frames. Its count
+	// includes native tools handled here rather than forwarded to the client.
+	var listed, native, dispatched int64
+	var collecting []pendingMcpExec
+	var pending [][]pendingMcpExec
+	var results <-chan []toolResultInfo
+	// A cold continuation ends the upstream stream after its first batch.
+	flushBatch := func() (endStream bool) {
+		if listed == 0 && mcp.parallel {
+			dispatched += native + int64(len(collecting))
+		} else {
+			dispatched = 0
+		}
+		listed, native = 0, 0
+		if len(collecting) == 0 {
+			return false
+		}
+		pending = append(pending, collecting)
+		collecting = nil
+		if len(pending) == 1 {
+			results = toolResultCh
+			mcp.send(pending[0]...)
+		}
+		return toolResultCh == nil
+	}
+	finishStream := func() error {
+		if err := stream.Err(); err != nil {
+			return err
+		}
+		if toolResultCh == nil {
+			flushBatch()
+		} else if len(collecting) != 0 || len(pending) != 0 {
+			return fmt.Errorf("cursor: upstream closed with outstanding MCP calls: %w", io.ErrUnexpectedEOF)
+		}
+		return nil
+	}
 	log.Debugf("cursor: processH2SessionFrames started for streamID=%s, waiting for data...", stream.ID())
 	idleTimer := time.NewTimer(cursorFrameIdleTimeout)
 	defer idleTimer.Stop()
@@ -1352,11 +1497,36 @@ func processH2SessionFrames(
 			// server request went unanswered (or the pipeline froze) and the
 			// turn would otherwise hang forever.
 			return fmt.Errorf("cursor: no frames for %v (stranded server request?)", cursorFrameIdleTimeout)
+		case batch, ok := <-results:
+			if !ok {
+				return nil
+			}
+			select {
+			case <-stream.Done():
+				return finishStream()
+			default:
+			}
+			if len(batch) != len(pending[0]) {
+				return fmt.Errorf("cursor: incomplete MCP result batch")
+			}
+			for i, call := range pending[0] {
+				reply := cursorproto.EncodeExecMcpResult(call.ExecMsgId, call.ExecId, batch[i].Content, batch[i].IsError)
+				if err := writeCursorReply(stream, reply); err != nil {
+					return err
+				}
+			}
+			pending[0] = nil
+			pending = pending[1:]
+			if len(pending) == 0 {
+				results = nil
+			} else {
+				mcp.send(pending[0]...)
+			}
 		case data, ok := <-stream.Data():
 			idleTimer.Reset(cursorFrameIdleTimeout)
 			if !ok {
 				log.Debugf("cursor: processH2SessionFrames[%s]: exiting: stream data channel closed", stream.ID())
-				return stream.Err() // may be RST_STREAM, GOAWAY, or nil for clean close
+				return finishStream()
 			}
 			// Log first 20 bytes of raw data for debugging
 			previewLen := min(20, len(data))
@@ -1388,218 +1558,109 @@ func processH2SessionFrames(
 					continue
 				}
 
-				msg, err := cursorproto.DecodeAgentServerMessage(payload)
+				messages, err := cursorproto.DecodeAgentServerMessages(payload)
 				if err != nil {
-					log.Debugf("cursor: failed to decode server message: %v", err)
-					continue
+					return fmt.Errorf("cursor: decode server message: %w", err)
 				}
 
-				log.Debugf("cursor: decoded server message type=%d", msg.Type)
-				switch msg.Type {
-				case cursorproto.ServerMsgTextDelta:
-					if msg.Text != "" && onText != nil {
-						onText(msg.Text, false)
-					}
-				case cursorproto.ServerMsgThinkingDelta:
-					if msg.Text != "" && onText != nil {
-						onText(msg.Text, true)
-					}
-				case cursorproto.ServerMsgThinkingCompleted:
-					// Handled by caller
-
-				case cursorproto.ServerMsgTurnEnded:
-					log.Debugf("cursor: TurnEnded received, stream will finish")
-					return nil // clean completion
-
-				case cursorproto.ServerMsgHeartbeat:
-					// Server heartbeat, ignore silently
-					continue
-
-				case cursorproto.ServerMsgCheckpoint:
-					if onCheckpoint != nil && len(msg.CheckpointData) > 0 {
-						onCheckpoint(msg.CheckpointData)
-					}
-					continue
-
-				case cursorproto.ServerMsgTokenDelta:
-					if tokenUsage != nil && msg.TokenDelta > 0 {
-						tokenUsage.addOutput(msg.TokenDelta)
-					}
-					continue
-
-				case cursorproto.ServerMsgKvGetBlob:
-					blobKey := cursorproto.BlobIdHex(msg.BlobId)
-					data := blobStore[blobKey]
-					resp := cursorproto.EncodeKvGetBlobResult(msg.KvId, data)
-					if errReply := writeCursorReply(stream, resp); errReply != nil {
-						return errReply
-					}
-
-				case cursorproto.ServerMsgKvSetBlob:
-					blobKey := cursorproto.BlobIdHex(msg.BlobId)
-					blobStore[blobKey] = append([]byte(nil), msg.BlobData...)
-					resp := cursorproto.EncodeKvSetBlobResult(msg.KvId)
-					if errReply := writeCursorReply(stream, resp); errReply != nil {
-						return errReply
-					}
-
-				case cursorproto.ServerMsgExecRequestCtx:
-					resp := cursorproto.EncodeExecRequestContextResult(msg.ExecMsgId, msg.ExecId, mcpTools)
-					if errReply := writeCursorReply(stream, resp); errReply != nil {
-						return errReply
-					}
-
-				case cursorproto.ServerMsgExecMcpArgs:
-					if onMcpExec != nil {
-						decodedArgs := decodeMcpArgsToJSON(msg.McpArgs)
-						toolCallId := normalizeToolCallID(msg.McpToolCallId)
-						if toolCallId == "" {
-							toolCallId = uuid.New().String()
+				var turnEnded, endStream bool
+				for _, msg := range messages {
+					log.Debugf("cursor: decoded server message type=%d", msg.Type)
+					switch msg.Type {
+					case cursorproto.ServerMsgTextDelta:
+						dispatched = 0
+						if msg.Text != "" && onText != nil {
+							onText(msg.Text, false)
 						}
-						log.Debugf("cursor: received mcpArgs from server: execMsgId=%d execId=%q toolName=%s toolCallId=%s",
-							msg.ExecMsgId, msg.ExecId, msg.McpToolName, toolCallId)
-						pending := pendingMcpExec{
-							ExecMsgId:  msg.ExecMsgId,
-							ExecId:     msg.ExecId,
-							ToolCallId: toolCallId,
-							ToolName:   msg.McpToolName,
-							Args:       decodedArgs,
+					case cursorproto.ServerMsgThinkingDelta:
+						dispatched = 0
+						if msg.Text != "" && onText != nil {
+							onText(msg.Text, true)
 						}
-						onMcpExec(pending)
+					case cursorproto.ServerMsgTurnEnded:
+						turnEnded = true
+						continue
 
-						if toolResultCh == nil {
-							return nil
-						}
-
-						// Inline mode: wait for tool result while handling KV/heartbeat
-						log.Debugf("cursor: waiting for tool result on channel (inline mode)...")
-						var toolResults []toolResultInfo
-						waitIdle := time.NewTimer(cursorFrameIdleTimeout)
-						defer waitIdle.Stop()
-					waitLoop:
-						for {
-							select {
-							case <-ctx.Done():
-								return ctx.Err()
-							case <-waitIdle.C:
-								return fmt.Errorf("cursor: no frames for %v while waiting for tool result (stranded server request?)", cursorFrameIdleTimeout)
-							case results, ok := <-toolResultCh:
-								if !ok {
-									return nil
-								}
-								toolResults = results
-								break waitLoop
-							case waitData, ok := <-stream.Data():
-								if !ok {
-									return stream.Err()
-								}
-								waitIdle.Reset(cursorFrameIdleTimeout)
-								buf.Write(waitData)
-								for {
-									cb := buf.Bytes()
-									if len(cb) == 0 {
-										break
-									}
-									wf, wp, wc, wok := cursorproto.ParseConnectFrame(cb)
-									if !wok {
-										break
-									}
-									buf.Next(wc)
-									if wf&cursorproto.ConnectEndStreamFlag != 0 {
-										continue
-									}
-									wmsg, werr := cursorproto.DecodeAgentServerMessage(wp)
-									if werr != nil {
-										continue
-									}
-									switch wmsg.Type {
-									case cursorproto.ServerMsgKvGetBlob:
-										blobKey := cursorproto.BlobIdHex(wmsg.BlobId)
-										d := blobStore[blobKey]
-										if errReply := writeCursorReply(stream, cursorproto.EncodeKvGetBlobResult(wmsg.KvId, d)); errReply != nil {
-											return errReply
-										}
-									case cursorproto.ServerMsgKvSetBlob:
-										blobKey := cursorproto.BlobIdHex(wmsg.BlobId)
-										blobStore[blobKey] = append([]byte(nil), wmsg.BlobData...)
-										if errReply := writeCursorReply(stream, cursorproto.EncodeKvSetBlobResult(wmsg.KvId)); errReply != nil {
-											return errReply
-										}
-									case cursorproto.ServerMsgExecRequestCtx:
-										if errReply := writeCursorReply(stream, cursorproto.EncodeExecRequestContextResult(wmsg.ExecMsgId, wmsg.ExecId, mcpTools)); errReply != nil {
-											return errReply
-										}
-									case cursorproto.ServerMsgCheckpoint:
-										if onCheckpoint != nil && len(wmsg.CheckpointData) > 0 {
-											onCheckpoint(wmsg.CheckpointData)
-										}
-									}
-								}
-							case <-stream.Done():
-								return stream.Err()
-							}
-						}
-
-						// Send MCP result
-						for _, tr := range toolResults {
-							if tr.ToolCallId == pending.ToolCallId {
-								log.Debugf("cursor: sending inline MCP result for tool=%s", pending.ToolName)
-								resultBytes := cursorproto.EncodeExecMcpResult(pending.ExecMsgId, pending.ExecId, tr.Content, false)
-								if errReply := writeCursorReply(stream, resultBytes); errReply != nil {
-									return errReply
-								}
-								break
-							}
+					case cursorproto.ServerMsgStepCompleted:
+						if flushBatch() {
+							endStream = true
 						}
 						continue
-					}
+					case cursorproto.ServerMsgHeartbeat:
+						if listed == 0 && len(collecting) > 0 && flushBatch() {
+							endStream = true
+						}
+						continue
 
-				case cursorproto.ServerMsgExecReadArgs:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeExecReadRejected(msg.ExecMsgId, msg.ExecId, msg.Path, rejectReason)); errReply != nil {
-						return errReply
+					case cursorproto.ServerMsgTokenDelta:
+						if tokenUsage != nil && msg.TokenDelta > 0 {
+							tokenUsage.addOutput(msg.TokenDelta)
+						}
+						continue
+
+					case cursorproto.ServerMsgToolRequestsListed:
+						if !mcp.parallel {
+							continue
+						}
+						listed = msg.ToolRequestCount
+						// A trailing list includes calls sent before a fallback
+						// heartbeat, even if the client has already answered them.
+						seen := native + int64(len(collecting))
+						if dispatched > 0 && listed == dispatched+seen {
+							listed -= dispatched
+						}
+						dispatched = 0
+					case cursorproto.ServerMsgToolBatchStarted:
+						dispatched = 0
+					case cursorproto.ServerMsgNativeToolStarted:
+						native++
+					case cursorproto.ServerMsgExecMcpArgs:
+						if endStream {
+							continue
+						}
+						if mcp.send == nil {
+							return fmt.Errorf("cursor: no client handler for MCP call")
+						}
+						call := pendingMcpExec{
+							ExecMsgId:  msg.ExecMsgId,
+							ExecId:     msg.ExecId,
+							ToolCallId: normalizeToolCallID(msg.McpToolCallId),
+							ToolName:   msg.McpToolName,
+							Args:       decodeMcpArgsToJSON(msg.McpArgs),
+						}
+						if call.ToolCallId == "" {
+							call.ToolCallId = uuid.New().String()
+						}
+						collecting = append(collecting, call)
+						if !mcp.parallel && flushBatch() {
+							endStream = true
+						}
+
+					default:
+						if err := handleServerRequest(msg); err != nil {
+							return err
+						}
 					}
-				case cursorproto.ServerMsgExecWriteArgs:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeExecWriteRejected(msg.ExecMsgId, msg.ExecId, msg.Path, rejectReason)); errReply != nil {
-						return errReply
+					if listed > 0 && native+int64(len(collecting)) >= listed {
+						if flushBatch() {
+							endStream = true
+						}
 					}
-				case cursorproto.ServerMsgExecDeleteArgs:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeExecDeleteRejected(msg.ExecMsgId, msg.ExecId, msg.Path, rejectReason)); errReply != nil {
-						return errReply
-					}
-				case cursorproto.ServerMsgExecLsArgs:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeExecLsRejected(msg.ExecMsgId, msg.ExecId, msg.Path, rejectReason)); errReply != nil {
-						return errReply
-					}
-				case cursorproto.ServerMsgExecGrepArgs:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeExecGrepError(msg.ExecMsgId, msg.ExecId, rejectReason)); errReply != nil {
-						return errReply
-					}
-				case cursorproto.ServerMsgExecShellArgs, cursorproto.ServerMsgExecShellStream:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeExecShellRejected(msg.ExecMsgId, msg.ExecId, msg.Command, msg.WorkingDirectory, rejectReason)); errReply != nil {
-						return errReply
-					}
-				case cursorproto.ServerMsgExecBgShellSpawn:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeExecBackgroundShellSpawnRejected(msg.ExecMsgId, msg.ExecId, msg.Command, msg.WorkingDirectory, rejectReason)); errReply != nil {
-						return errReply
-					}
-				case cursorproto.ServerMsgExecFetchArgs:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeExecFetchError(msg.ExecMsgId, msg.ExecId, msg.Url, rejectReason)); errReply != nil {
-						return errReply
-					}
-				case cursorproto.ServerMsgExecDiagnostics:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeExecDiagnosticsResult(msg.ExecMsgId, msg.ExecId)); errReply != nil {
-						return errReply
-					}
-				case cursorproto.ServerMsgExecWriteShellStdin:
-					if errReply := writeCursorReply(stream, cursorproto.EncodeExecWriteShellStdinError(msg.ExecMsgId, msg.ExecId, rejectReason)); errReply != nil {
-						return errReply
+				}
+				if endStream {
+					return nil
+				}
+				if turnEnded {
+					if flushBatch() || len(pending) == 0 {
+						return nil
 					}
 				}
 			}
 
 		case <-stream.Done():
-			log.Debugf("cursor: processH2SessionFrames exiting: stream done")
-			return stream.Err()
+			if len(stream.Data()) == 0 {
+				return finishStream()
+			}
 		}
 	}
 }
@@ -1621,6 +1682,7 @@ type parsedOpenAIRequest struct {
 type toolResultInfo struct {
 	ToolCallId string
 	Content    string
+	IsError    bool
 }
 
 func parseOpenAIRequest(payload []byte) *parsedOpenAIRequest {
