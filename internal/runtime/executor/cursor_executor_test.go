@@ -17,6 +17,7 @@ import (
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 type fakeCursorStream struct {
@@ -86,7 +87,7 @@ func cursorStreamPayload(chunks []cliproxyexecutor.StreamChunk) string {
 }
 
 func TestCursorExecuteReturnsReasoningAndUsage(t *testing.T) {
-	e := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ func(pendingMcpExec), _ <-chan []toolResultInfo, usage *cursorTokenUsage, _ func([]byte)) error {
+	e := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ cursorMCPHandler, _ <-chan []toolResultInfo, usage *cursorTokenUsage, _ func([]byte)) error {
 		onText("plan", true)
 		onText("answer", false)
 		usage.addOutput(7)
@@ -118,8 +119,8 @@ func TestCursorExecuteReturnsReasoningAndUsage(t *testing.T) {
 func TestCursorExecuteToolResultUsesColdContinuation(t *testing.T) {
 	clientID := normalizeToolCallID("call non-stream")
 	processCount := 0
-	e := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), onMcpExec func(pendingMcpExec), toolResultCh <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
-		if onMcpExec == nil {
+	e := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), onMcpExec cursorMCPHandler, toolResultCh <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
+		if onMcpExec.send == nil {
 			return errors.New("OpenAI non-stream request did not install an MCP callback")
 		}
 		if toolResultCh != nil {
@@ -127,7 +128,7 @@ func TestCursorExecuteToolResultUsesColdContinuation(t *testing.T) {
 		}
 		processCount++
 		if processCount == 1 {
-			onMcpExec(pendingMcpExec{ToolCallId: clientID, ToolName: "read", Args: `{"path":"README.md"}`})
+			onMcpExec.send(pendingMcpExec{ToolCallId: clientID, ToolName: "read", Args: `{"path":"README.md"}`})
 			return nil
 		}
 		onText("after tool", false)
@@ -167,9 +168,37 @@ func TestCursorExecuteToolResultUsesColdContinuation(t *testing.T) {
 	}
 }
 
+func TestCursorExecuteTranslatedToolCall(t *testing.T) {
+	for _, tc := range []struct {
+		format  sdktranslator.Format
+		payload string
+		name    string
+	}{
+		{sdktranslator.FormatOpenAIResponse, `{"input":"hello","tools":[{"type":"function","name":"lookup"}]}`, "output.#(type==\"function_call\").name"},
+		{sdktranslator.FormatClaude, `{"messages":[{"role":"user","content":"hello"}],"tools":[{"name":"lookup","input_schema":{"type":"object"}}]}`, "content.#(type==\"tool_use\").name"},
+	} {
+		t.Run(tc.format.String(), func(t *testing.T) {
+			e := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, _ func(string, bool), onCall cursorMCPHandler, _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
+				if onCall.send != nil {
+					onCall.send(pendingMcpExec{ToolCallId: "call_1", ToolName: "lookup", Args: `{}`})
+				}
+				return nil
+			})
+			req := cliproxyexecutor.Request{Model: "cursor-test-model", Payload: []byte(tc.payload)}
+			resp, err := e.Execute(t.Context(), cursorTestAuth(), req, cliproxyexecutor.Options{SourceFormat: tc.format, OriginalRequest: req.Payload})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := ojson.GetBytes(resp.Payload, tc.name).String(); got != "lookup" {
+				t.Fatalf("missing lookup tool call: %s", resp.Payload)
+			}
+		})
+	}
+}
+
 func TestCursorExecuteReasoningOnlyErrorIsFailure(t *testing.T) {
 	boom := errors.New("upstream reset")
-	e := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ func(pendingMcpExec), _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
+	e := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ cursorMCPHandler, _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
 		onText("partial thought", true)
 		return boom
 	})
@@ -180,7 +209,7 @@ func TestCursorExecuteReasoningOnlyErrorIsFailure(t *testing.T) {
 
 func TestCursorExecuteStreamPostChunkErrorIsTerminalError(t *testing.T) {
 	boom := errors.New("upstream reset")
-	e := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ func(pendingMcpExec), _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
+	e := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ cursorMCPHandler, _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
 		onText("partial", false)
 		return boom
 	})
@@ -209,10 +238,10 @@ func TestCursorExecuteStreamClaudeThinkingToolBoundaryAndResume(t *testing.T) {
 	rawToolCallID := "call-a b\n\t"
 	clientToolCallID := normalizeToolCallID(rawToolCallID)
 	processorResult := make(chan error, 1)
-	e := newCursorExecutorHarness(func(ctx context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), onMcpExec func(pendingMcpExec), toolResultCh <-chan []toolResultInfo, usage *cursorTokenUsage, _ func([]byte)) error {
+	e := newCursorExecutorHarness(func(ctx context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), onMcpExec cursorMCPHandler, toolResultCh <-chan []toolResultInfo, usage *cursorTokenUsage, _ func([]byte)) error {
 		onText("plan", true)
 		onText("answer", false)
-		onMcpExec(pendingMcpExec{
+		onMcpExec.send(pendingMcpExec{
 			ExecMsgId:  1,
 			ExecId:     "exec-1",
 			ToolCallId: clientToolCallID,
@@ -400,7 +429,7 @@ func TestCursorExecuteColdContinuationRetiresAllConversationState(t *testing.T) 
 	firstStream := newFakeCursorStream()
 	secondStream := newFakeCursorStream()
 	canceled := 0
-	e := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ func(pendingMcpExec), _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
+	e := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ cursorMCPHandler, _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
 		onText("continued", false)
 		return nil
 	})
@@ -574,7 +603,7 @@ func TestCursorStreamCoalescerFlushesOnCadence(t *testing.T) {
 
 func TestCursorExecuteStreamCancellationBeforeFirstChunkReturns(t *testing.T) {
 	processorExited := make(chan struct{})
-	e := newCursorExecutorHarness(func(ctx context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, _ func(string, bool), _ func(pendingMcpExec), _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
+	e := newCursorExecutorHarness(func(ctx context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, _ func(string, bool), _ cursorMCPHandler, _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
 		<-ctx.Done()
 		close(processorExited)
 		return nil
@@ -595,7 +624,7 @@ func TestCursorExecuteStreamCancellationBeforeFirstChunkReturns(t *testing.T) {
 func TestCursorExecuteStreamOpenAICancellationAfterFirstChunkStopsSession(t *testing.T) {
 	processorExited := make(chan struct{})
 	stream := newFakeCursorStream()
-	e := newCursorExecutorHarness(func(ctx context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ func(pendingMcpExec), _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
+	e := newCursorExecutorHarness(func(ctx context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ cursorMCPHandler, _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
 		onText("first", false)
 		<-ctx.Done()
 		close(processorExited)
@@ -624,7 +653,7 @@ func TestCursorExecuteStreamOpenAICancellationAfterFirstChunkStopsSession(t *tes
 func TestCursorExecuteStreamClaudeCancellationRetainsSessionLifetime(t *testing.T) {
 	release := make(chan struct{})
 	processorExited := make(chan struct{})
-	e := newCursorExecutorHarness(func(ctx context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ func(pendingMcpExec), _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
+	e := newCursorExecutorHarness(func(ctx context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ cursorMCPHandler, _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
 		onText("first", false)
 		select {
 		case <-ctx.Done():
@@ -696,6 +725,43 @@ func TestCursorResumeCancellationRestoresSession(t *testing.T) {
 	}
 }
 
+type cancelOnCursorHandoff struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (c cancelOnCursorHandoff) Done() <-chan struct{} {
+	c.cancel()
+	return c.Context.Done()
+}
+
+func TestCursorCancelDuringResultHandoff(t *testing.T) {
+	e := NewCursorExecutor(nil)
+	const key = "cursor-test:handoff"
+	s := &cursorSession{
+		owner:          e.beginConversationStream("handoff"),
+		conversationID: "handoff",
+		cancel:         func() {},
+		pending:        []pendingMcpExec{{ToolCallId: "one"}},
+		toolResultCh:   make(chan []toolResultInfo),
+		resumeOutCh:    make(chan cliproxyexecutor.StreamChunk, 1),
+		resumed:        make(chan struct{}),
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := e.resumeWithToolResults(cancelOnCursorHandoff{ctx, cancel}, key, s,
+		&parsedOpenAIRequest{ToolResults: []toolResultInfo{{ToolCallId: "one"}}},
+		sdktranslator.FormatClaude, sdktranslator.FormatOpenAI, cursorTestRequest(true), nil, nil, true)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("want cancellation, got %v", err)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.sessions[key] != s || s.resumeCtx != nil {
+		t.Fatal("canceled handoff did not restore a detached session")
+	}
+}
+
 func TestCursorResumeInvalidSessionIsDiscarded(t *testing.T) {
 	e := NewCursorExecutor(nil)
 	sessionKey := "cursor-test:invalid-session"
@@ -738,7 +804,6 @@ func TestCursorResumeRejectsUnmatchedToolResultAndRestoresSession(t *testing.T) 
 	e := NewCursorExecutor(nil)
 	sessionKey := "cursor-test:pending-session"
 	owner := e.beginConversationStream("pending-session")
-	switched := false
 	session := &cursorSession{
 		pending:        []pendingMcpExec{{ToolCallId: "call-good"}},
 		toolResultCh:   make(chan []toolResultInfo, 1),
@@ -746,7 +811,7 @@ func TestCursorResumeRejectsUnmatchedToolResultAndRestoresSession(t *testing.T) 
 		cancel:         func() {},
 		conversationID: "pending-session",
 		owner:          owner,
-		switchOutput:   func(chan cliproxyexecutor.StreamChunk, context.Context) { switched = true },
+		resumed:        make(chan struct{}),
 	}
 	_, err := e.resumeWithToolResults(
 		context.Background(),
@@ -766,8 +831,8 @@ func TestCursorResumeRejectsUnmatchedToolResultAndRestoresSession(t *testing.T) 
 	e.mu.Lock()
 	restored := e.sessions[sessionKey]
 	e.mu.Unlock()
-	if restored != session || switched {
-		t.Fatalf("unmatched result lost session ownership: restored=%v switched=%v", restored == session, switched)
+	if restored != session || session.resumeCtx != nil {
+		t.Fatalf("unmatched result lost session ownership: restored=%v switched=%v", restored == session, session.resumeCtx != nil)
 	}
 	select {
 	case results := <-session.toolResultCh:
@@ -780,7 +845,7 @@ func TestCursorOpenAIToolResultUsesColdContinuation(t *testing.T) {
 	clientID := normalizeToolCallID("call immediate")
 	var processMu sync.Mutex
 	processCount := 0
-	e := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), onMcpExec func(pendingMcpExec), toolResultCh <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
+	e := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), onMcpExec cursorMCPHandler, toolResultCh <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
 		if toolResultCh != nil {
 			return errors.New("OpenAI request parked an H2 tool session")
 		}
@@ -789,7 +854,7 @@ func TestCursorOpenAIToolResultUsesColdContinuation(t *testing.T) {
 		current := processCount
 		processMu.Unlock()
 		if current == 1 {
-			onMcpExec(pendingMcpExec{ToolCallId: clientID, ToolName: "read", Args: `{}`})
+			onMcpExec.send(pendingMcpExec{ToolCallId: clientID, ToolName: "read", Args: `{}`})
 			return nil
 		}
 		onText("after tool", false)
@@ -845,7 +910,7 @@ func TestCursorOpenAIToolResultUsesColdContinuation(t *testing.T) {
 func TestCursorExecuteStreamConcurrentCancelAndFirstEmit(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		gate := make(chan struct{})
-		e := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ func(pendingMcpExec), _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
+		e := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ cursorMCPHandler, _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
 			<-gate
 			onText("first", false)
 			return nil
@@ -878,7 +943,7 @@ func TestCursorExecuteStreamConcurrentCancelAndFirstEmit(t *testing.T) {
 
 func TestCursorExecuteStreamBackpressureCancellationUnblocks(t *testing.T) {
 	processorExited := make(chan struct{})
-	e := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ func(pendingMcpExec), _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
+	e := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ cursorMCPHandler, _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
 		defer close(processorExited)
 		for i := 0; i < 256; i++ {
 			onText("x", i%2 == 0)
@@ -900,7 +965,7 @@ func TestCursorExecuteStreamBackpressureCancellationUnblocks(t *testing.T) {
 }
 
 func TestCursorOpenAIExecutorEmitsNoDoneChunk(t *testing.T) {
-	e := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ func(pendingMcpExec), _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
+	e := newCursorExecutorHarness(func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ cursorMCPHandler, _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
 		onText("ok", false)
 		return nil
 	})
@@ -922,8 +987,9 @@ type anyMCPTools = []cursorproto.McpToolDef
 
 // recordingCursorStream captures written request frames for assertions.
 type recordingCursorStream struct {
-	inner   *fakeCursorStream
-	capture *[]byte
+	inner    *fakeCursorStream
+	capture  *[]byte
+	writeErr error
 }
 
 func (s *recordingCursorStream) ID() string          { return s.inner.ID() }
@@ -935,7 +1001,119 @@ func (s *recordingCursorStream) Err() error { return s.inner.Err() }
 func (s *recordingCursorStream) Close()     { s.inner.Close() }
 func (s *recordingCursorStream) Write(p []byte) error {
 	*s.capture = append(*s.capture, p...)
+	if s.writeErr != nil {
+		return s.writeErr
+	}
 	return s.inner.Write(p)
+}
+
+func TestCursorMcpStateReply(t *testing.T) {
+	tool := cursorproto.McpToolDef{Name: "lookup", Description: "Look up a city", InputSchema: []byte(`{"type":"object"}`)}
+	writeErr := errors.New("stream write failed")
+	for _, tc := range []struct {
+		name      string
+		ids       []string
+		inline    bool
+		wantProxy bool
+		writeErr  error
+	}{
+		{name: "proxy", ids: []string{"proxy"}, wantProxy: true},
+		{name: "unfiltered", wantProxy: true},
+		{name: "unknown", ids: []string{"other"}},
+		{name: "inline", ids: []string{"other", "proxy", "proxy"}, inline: true, wantProxy: true},
+		{name: "write failure", writeErr: writeErr},
+		{name: "inline write failure", inline: true, writeErr: writeErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var written []byte
+			stream := &recordingCursorStream{inner: newFakeCursorStream(), capture: &written, writeErr: tc.writeErr}
+			stream.inner.data = make(chan []byte, 2)
+			field := func(dst []byte, num protowire.Number, value []byte) []byte {
+				return protowire.AppendBytes(protowire.AppendTag(dst, num, protowire.BytesType), value)
+			}
+			var results chan []toolResultInfo
+			if tc.inline {
+				results = make(chan []toolResultInfo)
+				call := field(nil, cursorproto.ESM_McpArgs, field(nil, cursorproto.MCA_Name, []byte(tool.Name)))
+				stream.inner.data <- cursorproto.FrameConnectMessage(field(nil, cursorproto.ASM_ExecServerMessage, call), 0)
+			}
+			var args []byte
+			for _, id := range tc.ids {
+				args = field(args, 1, []byte(id))
+			}
+			exec := protowire.AppendVarint(protowire.AppendTag(nil, cursorproto.ESM_Id, protowire.VarintType), 1)
+			exec = field(exec, cursorproto.ESM_ExecId, []byte("state-1"))
+			exec = field(exec, 19, nil) // span_context precedes the state request
+			exec = field(exec, 36, args)
+			stream.inner.data <- cursorproto.FrameConnectMessage(field(nil, cursorproto.ASM_ExecServerMessage, exec), 0)
+			close(stream.inner.data)
+
+			var called bool
+			err := processH2SessionFrames(t.Context(), stream, nil, []cursorproto.McpToolDef{tool}, nil, cursorMCPHandler{send: func(...pendingMcpExec) {
+				called = true
+			}}, results, nil, nil)
+			wantErr := tc.writeErr
+			if wantErr == nil {
+				wantErr = cursorFixtureEOF(tc.inline)
+			}
+			if called != tc.inline || !errors.Is(err, wantErr) {
+				t.Fatalf("tool called = %v, err = %v; want %v, %v", called, err, tc.inline, wantErr)
+			}
+			if tc.writeErr != nil {
+				return
+			}
+			flags, payload, n, ok := cursorproto.ParseConnectFrame(written)
+			if !ok || flags != 0 || n != len(written) {
+				t.Fatalf("want one MCP state reply, got %d bytes", len(written))
+			}
+			reply := cursorMcpStateUniqueFields(t, cursorMcpStateUniqueFields(t, payload)[2])
+			if !bytes.Equal(reply[1], []byte{1}) || string(reply[15]) != "state-1" {
+				t.Fatalf("wrong exec identifiers: %x", reply)
+			}
+			success, ok := cursorMcpStateUniqueFields(t, reply[36])[1]
+			if !ok || (len(success) != 0) != tc.wantProxy {
+				t.Fatalf("want success with proxy=%v, got %x", tc.wantProxy, reply[36])
+			}
+			if !tc.wantProxy {
+				return
+			}
+			server := cursorMcpStateUniqueFields(t, cursorMcpStateUniqueFields(t, success)[1])
+			if string(server[1]) != "proxy" || string(server[2]) != "proxy" || string(server[7]) != "connected" {
+				t.Fatalf("unexpected server: %q", server)
+			}
+			def := cursorMcpStateUniqueFields(t, server[5])
+			if string(def[1]) != tool.Name || string(def[2]) != tool.Description || string(def[4]) != "proxy" || string(def[5]) != tool.Name {
+				t.Fatalf("unexpected tool: %q", def)
+			}
+			schema, err := cursorproto.ProtobufValueBytesToJSON(def[3])
+			obj, ok := schema.(map[string]any)
+			if err != nil || !ok || obj["type"] != "object" || !bytes.Equal(def[6], tool.InputSchema) {
+				t.Fatalf("unexpected schema: %v, %q, %v", schema, def[6], err)
+			}
+		})
+	}
+}
+
+func cursorMcpStateUniqueFields(t *testing.T, data []byte) map[protowire.Number][]byte {
+	t.Helper()
+	fields := make(map[protowire.Number][]byte)
+	for len(data) > 0 {
+		num, typ, n := protowire.ConsumeField(data)
+		if n < 0 {
+			t.Fatal(protowire.ParseError(n))
+		}
+		if _, exists := fields[num]; exists {
+			t.Fatalf("duplicate field %d", num)
+		}
+		_, _, tag := protowire.ConsumeTag(data)
+		value := data[tag:n]
+		if typ == protowire.BytesType {
+			value, _ = protowire.ConsumeBytes(value)
+		}
+		fields[num] = value
+		data = data[n:]
+	}
+	return fields
 }
 
 // TestCursorExecuteNonStreamFlattensConversationTurns guards the fix for the
@@ -949,7 +1127,7 @@ func TestCursorExecuteNonStreamFlattensConversationTurns(t *testing.T) {
 	e.openStream = func(string) (cursorStream, error) {
 		return &recordingCursorStream{inner: newFakeCursorStream(), capture: &written}, nil
 	}
-	e.processFrames = func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ func(pendingMcpExec), _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
+	e.processFrames = func(_ context.Context, _ cursorStream, _ map[string][]byte, _ anyMCPTools, onText func(string, bool), _ cursorMCPHandler, _ <-chan []toolResultInfo, _ *cursorTokenUsage, _ func([]byte)) error {
 		onText("answer", false)
 		return nil
 	}

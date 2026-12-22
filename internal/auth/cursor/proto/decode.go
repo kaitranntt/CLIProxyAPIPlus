@@ -6,6 +6,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 )
 
 // ServerMessageType identifies the kind of decoded server message.
@@ -31,16 +32,28 @@ const (
 	ServerMsgExecShellStream                       // Rejected: shell stream
 	ServerMsgExecBgShellSpawn                      // Rejected: background shell
 	ServerMsgExecWriteShellStdin                   // Rejected: write shell stdin
-	ServerMsgExecOther                             // Other exec types (respond with empty)
+	ServerMsgExecOther                             // Unsupported exec request
 	ServerMsgTurnEnded                             // Turn has ended (no more output)
 	ServerMsgHeartbeat                             // Server heartbeat
 	ServerMsgTokenDelta                            // Token usage delta
 	ServerMsgCheckpoint                            // Conversation checkpoint update
+	ServerMsgExecMcpState                          // Server requests the current MCP catalog
+	ServerMsgWebSearchQuery                        // Native web search approval
+	ServerMsgExecRedactedRead
+	ServerMsgExecMiniSweAgentBash
+	ServerMsgWebFetchQuery
+	ServerMsgNativeToolStarted
+	ServerMsgToolBatchStarted
+	ServerMsgToolRequestsListed
+	ServerMsgStepCompleted
 )
 
 // DecodedServerMessage holds parsed data from an AgentServerMessage.
 type DecodedServerMessage struct {
 	Type ServerMessageType
+
+	QueryID          uint32
+	ToolRequestCount int64
 
 	// For text/thinking deltas
 	Text string
@@ -58,6 +71,7 @@ type DecodedServerMessage struct {
 	McpToolName   string
 	McpToolCallId string
 	McpArgs       map[string][]byte // arg name -> protobuf-encoded value
+	McpServerIDs  []string
 
 	// For rejection context
 	Path             string
@@ -75,30 +89,15 @@ type DecodedServerMessage struct {
 	CheckpointData []byte
 }
 
-// isReplyRequiredType reports whether the decoded message type carries a
-// server request that must receive an inline client reply.
-func isReplyRequiredType(t ServerMessageType) bool {
-	switch t {
-	case ServerMsgKvGetBlob, ServerMsgKvSetBlob,
-		ServerMsgExecRequestCtx, ServerMsgExecMcpArgs,
-		ServerMsgExecShellArgs, ServerMsgExecReadArgs, ServerMsgExecWriteArgs,
-		ServerMsgExecDeleteArgs, ServerMsgExecLsArgs, ServerMsgExecGrepArgs,
-		ServerMsgExecFetchArgs, ServerMsgExecDiagnostics, ServerMsgExecShellStream,
-		ServerMsgExecBgShellSpawn, ServerMsgExecWriteShellStdin, ServerMsgExecOther:
-		return true
-	}
-	return false
-}
-
-// DecodeAgentServerMessage parses an AgentServerMessage and returns
-// a structured representation of the first meaningful message found.
-func DecodeAgentServerMessage(data []byte) (*DecodedServerMessage, error) {
-	msg := &DecodedServerMessage{Type: ServerMsgUnknown}
+// DecodeAgentServerMessages returns all recognized top-level messages in wire
+// order. Reject the entire frame on error before any requests are answered.
+func DecodeAgentServerMessages(data []byte) ([]*DecodedServerMessage, error) {
+	var messages []*DecodedServerMessage
 
 	for len(data) > 0 {
 		num, typ, n := protowire.ConsumeTag(data)
 		if n < 0 {
-			return msg, fmt.Errorf("invalid tag")
+			return nil, fmt.Errorf("invalid tag")
 		}
 		data = data[n:]
 
@@ -106,40 +105,41 @@ func DecodeAgentServerMessage(data []byte) (*DecodedServerMessage, error) {
 		case protowire.BytesType:
 			val, n := protowire.ConsumeBytes(data)
 			if n < 0 {
-				return msg, fmt.Errorf("invalid bytes field %d", num)
+				return nil, fmt.Errorf("invalid bytes field %d", num)
 			}
 			data = data[n:]
 
-			// Debug: log top-level ASM fields
-			log.Debugf("DecodeAgentServerMessage: found ASM field %d, len=%d", num, len(val))
-
+			log.Debugf("DecodeAgentServerMessages: found ASM field %d, len=%d", num, len(val))
+			msg := &DecodedServerMessage{}
 			switch num {
 			case ASM_InteractionUpdate:
-				if isReplyRequiredType(msg.Type) {
-					// A co-threaded exec/KV request decoded earlier in this
-					// frame must not be clobbered by a trailing interaction
-					// update: dropping it would strand the server waiting for
-					// the inline reply it expects.
-					log.Debugf("DecodeAgentServerMessage: skipping trailing InteractionUpdate to preserve %v", msg.Type)
-				} else {
-					log.Debugf("DecodeAgentServerMessage: calling decodeInteractionUpdate")
-					decodeInteractionUpdate(val, msg)
+				decodeInteractionUpdate(val, msg)
+			case ASM_InteractionQuery:
+				if err := decodeInteractionQuery(val, msg); err != nil {
+					return nil, err
 				}
 			case ASM_ExecServerMessage:
-				log.Debugf("DecodeAgentServerMessage: calling decodeExecServerMessage")
 				decodeExecServerMessage(val, msg)
+				if msg.Type == ServerMsgExecOther {
+					return nil, fmt.Errorf("unsupported Cursor exec request field %d", msg.ExecFieldNumber)
+				}
 			case ASM_KvServerMessage:
 				decodeKvServerMessage(val, msg)
+				if msg.Type != ServerMsgKvGetBlob && msg.Type != ServerMsgKvSetBlob {
+					return nil, fmt.Errorf("unsupported Cursor KV request")
+				}
 			case ASM_ConversationCheckpoint:
 				msg.Type = ServerMsgCheckpoint
 				msg.CheckpointData = append([]byte(nil), val...) // copy raw bytes
-				log.Debugf("DecodeAgentServerMessage: captured checkpoint %d bytes", len(val))
+			}
+			if msg.Type != ServerMsgUnknown {
+				messages = append(messages, msg)
 			}
 
 		case protowire.VarintType:
 			_, n := protowire.ConsumeVarint(data)
 			if n < 0 {
-				return msg, fmt.Errorf("invalid varint field %d", num)
+				return nil, fmt.Errorf("invalid varint field %d", num)
 			}
 			data = data[n:]
 
@@ -147,13 +147,43 @@ func DecodeAgentServerMessage(data []byte) (*DecodedServerMessage, error) {
 			// Skip unknown wire types
 			n := protowire.ConsumeFieldValue(num, typ, data)
 			if n < 0 {
-				return msg, fmt.Errorf("invalid field %d", num)
+				return nil, fmt.Errorf("invalid field %d", num)
 			}
 			data = data[n:]
 		}
 	}
 
-	return msg, nil
+	return messages, nil
+}
+
+func decodeInteractionQuery(data []byte, msg *DecodedServerMessage) error {
+	query := newMsg("InteractionQuery")
+	if err := proto.Unmarshal(data, query); err != nil {
+		return fmt.Errorf("invalid Cursor interaction query: %w", err)
+	}
+	msg.QueryID = uint32(query.Get(field(query, "id")).Uint())
+	variant := query.WhichOneof(query.Descriptor().Oneofs().ByName("query"))
+	if raw := query.GetUnknown(); len(raw) != 0 {
+		// Never approve a search if an unrecognized variant shares the envelope.
+		num, typ, n := protowire.ConsumeField(raw)
+		if variant != nil || num != IQ_WebFetchRequest || typ != protowire.BytesType || n != len(raw) {
+			return fmt.Errorf("unsupported Cursor interaction query field %d", num)
+		}
+		msg.Type = ServerMsgWebFetchQuery
+		return nil
+	}
+	if variant == nil {
+		return fmt.Errorf("missing Cursor interaction query")
+	}
+	if variant.Name() != "web_search_request_query" {
+		return fmt.Errorf("unsupported Cursor interaction query field %d (%s)", variant.Number(), variant.Name())
+	}
+	search := query.Get(variant).Message()
+	if !search.Has(search.Descriptor().Fields().ByName("args")) {
+		return fmt.Errorf("missing Cursor web search arguments")
+	}
+	msg.Type = ServerMsgWebSearchQuery
+	return nil
 }
 
 func decodeInteractionUpdate(data []byte, msg *DecodedServerMessage) {
@@ -189,8 +219,15 @@ func decodeInteractionUpdate(data []byte, msg *DecodedServerMessage) {
 				msg.Type = ServerMsgThinkingCompleted
 				log.Debugf("decodeInteractionUpdate: ThinkingCompleted")
 			case 2:
-				// tool_call_started - ignore but log
-				log.Debugf("decodeInteractionUpdate: ToolCallStarted (ignored)")
+				// The list count includes native tools (including MCP discovery).
+				// Only count those here: MCP calls are counted on their exec frame.
+				tool := decodeBytesField(val, 2)                         // ToolCallStartedUpdate.tool_call
+				if len(tool) != 0 && decodeBytesField(tool, 15) == nil { // ToolCall.mcp_tool_call
+					msg.Type = ServerMsgNativeToolStarted
+				}
+			case 27: // ToolRequestsListedUpdate
+				msg.Type = ServerMsgToolRequestsListed
+				msg.ToolRequestCount = decodeVarintField(val, 1)
 			case 3:
 				// tool_call_completed - ignore but log
 				log.Debugf("decodeInteractionUpdate: ToolCallCompleted (ignored)")
@@ -206,12 +243,10 @@ func decodeInteractionUpdate(data []byte, msg *DecodedServerMessage) {
 				// turn_ended - critical: model finished generating
 				msg.Type = ServerMsgTurnEnded
 				log.Debugf("decodeInteractionUpdate: TurnEndedUpdate - stream should end")
-			case 16:
-				// step_started - ignore
-				log.Debugf("decodeInteractionUpdate: StepStartedUpdate (ignored)")
+			case 16: // step_started; partial_tool_call can belong to the current batch
+				msg.Type = ServerMsgToolBatchStarted
 			case 17:
-				// step_completed - ignore
-				log.Debugf("decodeInteractionUpdate: StepCompletedUpdate (ignored)")
+				msg.Type = ServerMsgStepCompleted
 			default:
 				log.Debugf("decodeInteractionUpdate: unknown field %d", num)
 			}
@@ -339,14 +374,22 @@ func decodeExecServerMessage(data []byte, msg *DecodedServerMessage) {
 			case ESM_McpArgs:
 				msg.Type = ServerMsgExecMcpArgs
 				decodeMcpArgs(val, msg)
+			case ESM_McpStateExecArgs:
+				decodeMcpStateArgs(val, msg)
 			case ESM_ShellArgs:
 				msg.Type = ServerMsgExecShellArgs
 				decodeShellArgs(val, msg)
 			case ESM_ShellStreamArgs:
 				msg.Type = ServerMsgExecShellStream
 				decodeShellArgs(val, msg)
+			case ESM_MiniSweAgentBashArgs:
+				msg.Type = ServerMsgExecMiniSweAgentBash
+				decodeShellArgs(val, msg)
 			case ESM_ReadArgs:
 				msg.Type = ServerMsgExecReadArgs
+				msg.Path = decodeStringField(val, RA_Path)
+			case ESM_RedactedReadArgs:
+				msg.Type = ServerMsgExecRedactedRead
 				msg.Path = decodeStringField(val, RA_Path)
 			case ESM_WriteArgs:
 				msg.Type = ServerMsgExecWriteArgs
@@ -369,6 +412,8 @@ func decodeExecServerMessage(data []byte, msg *DecodedServerMessage) {
 				decodeShellArgs(val, msg) // same structure
 			case ESM_WriteShellStdinArgs:
 				msg.Type = ServerMsgExecWriteShellStdin
+			case 19, 57: // span_context and machine_id are metadata, not exec requests
+				continue
 			default:
 				// Unknown exec types - only set if we haven't identified the type yet
 				// (other fields like span_context (19) come after the exec type field)
@@ -386,6 +431,31 @@ func decodeExecServerMessage(data []byte, msg *DecodedServerMessage) {
 			data = data[n:]
 		}
 	}
+}
+
+func decodeMcpStateArgs(data []byte, msg *DecodedServerMessage) {
+	for len(data) > 0 {
+		num, typ, n := protowire.ConsumeTag(data)
+		if n < 0 {
+			return
+		}
+		data = data[n:]
+		if num == 1 && typ == protowire.BytesType { // repeated server_identifiers
+			id, size := protowire.ConsumeString(data)
+			if size < 0 {
+				return
+			}
+			msg.McpServerIDs = append(msg.McpServerIDs, id)
+			data = data[size:]
+		} else {
+			size := protowire.ConsumeFieldValue(num, typ, data)
+			if size < 0 {
+				return
+			}
+			data = data[size:]
+		}
+	}
+	msg.Type = ServerMsgExecMcpState
 }
 
 func decodeMcpArgs(data []byte, msg *DecodedServerMessage) {
@@ -523,7 +593,8 @@ func decodeStringField(data []byte, targetField protowire.Number) string {
 	return ""
 }
 
-// decodeBytesField extracts bytes from the first matching field in a submessage.
+// decodeBytesField returns nil for a missing field and a non-nil slice for a
+// present field, even when the submessage is empty (e.g. ToolCall.mcp_tool_call).
 func decodeBytesField(data []byte, targetField protowire.Number) []byte {
 	for len(data) > 0 {
 		num, typ, n := protowire.ConsumeTag(data)
@@ -539,7 +610,7 @@ func decodeBytesField(data []byte, targetField protowire.Number) []byte {
 			}
 			data = data[n:]
 			if num == targetField {
-				return append([]byte(nil), val...)
+				return append([]byte{}, val...)
 			}
 		} else {
 			n := protowire.ConsumeFieldValue(num, typ, data)
