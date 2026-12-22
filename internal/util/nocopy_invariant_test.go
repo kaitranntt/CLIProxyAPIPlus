@@ -174,6 +174,7 @@ var reviewedInPlaceByteWrites = map[string]reviewedInPlaceByteWrite{
 	"internal/auth/cursor/proto/connect.go":                         {1, "copies a protobuf payload into a freshly allocated Connect frame"},
 	"sdk/cliproxy/auth/conductor_home.go":                           {1, "shifts creditsCandidateEntry structs inside a local slice to prioritize the session-bound auth; no byte of any JSON payload is rewritten"},
 	"sdk/cliproxy/auth/selector_weighted.go":                        {2, "shifts weightedPoolMember bookkeeping structs when inserting or removing members; no byte of any JSON payload is rewritten"},
+	"sdk/cliproxy/session/identity.go":                              {1, "copies string chunks into rootHasher's private scratch buffer before hashing; no no-copy JSON result can alias r.scratch"},
 }
 
 // TestInPlaceByteWritesAreReviewed keeps the set of in-place byte writes small

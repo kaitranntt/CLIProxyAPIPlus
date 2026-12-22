@@ -42,6 +42,9 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 		if IsAuthTokenPayloadKey(k) {
 			continue
 		}
+		if strings.EqualFold(strings.TrimSpace(k), AttributeAuthKind) && target.AuthKind() != AuthKindAPIKey {
+			continue
+		}
 		if strings.EqualFold(strings.TrimSpace(target.Provider), "antigravity") {
 			switch strings.ToLower(strings.TrimSpace(k)) {
 			case "scope", "aicode_scope_granted":
@@ -244,7 +247,9 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 			changedByUser := !reflect.DeepEqual(baseState, currentState)
 
 			if changedByExecutor && !changedByUser {
-				merged.ModelStates[model] = updState.Clone()
+				cloned := updState.Clone()
+				preserveModelStateRecoveryWatermarks(cloned, currentState)
+				merged.ModelStates[model] = cloned
 			}
 		}
 		if baseModels != nil {

@@ -217,6 +217,20 @@ type payloadRuleHooks struct {
 	resolveCodexToolName func(string) string
 }
 
+// HasConfiguredPayloadRules reports whether cfg defines any payload rule group.
+func HasConfiguredPayloadRules(cfg *config.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	rules := cfg.Payload
+	return len(rules.Default) != 0 ||
+		len(rules.DefaultRaw) != 0 ||
+		len(rules.Override) != 0 ||
+		len(rules.OverrideRaw) != 0 ||
+		len(rules.Replace) != 0 ||
+		len(rules.Filter) != 0
+}
+
 func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, auth *cliproxyauth.Auth, sourceModelIDs []string, trackedPaths ...string) (map[string]bool, bool) {
 	return applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, auth, sourceModelIDs, payloadRuleHooks{}, trackedPaths...)
 }
@@ -235,20 +249,22 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 	modelPath := buildPayloadPath(root, "model")
 	if cfg != nil {
 		rules = cfg.Payload
-		hasPayloadRules = len(rules.Default) != 0 || len(rules.DefaultRaw) != 0 || len(rules.Override) != 0 || len(rules.OverrideRaw) != 0 || len(rules.Replace) != 0 || len(rules.Filter) != 0
+		hasPayloadRules = HasConfiguredPayloadRules(cfg)
 		if hasPayloadRules {
 			candidates = payloadModelCandidates(model, requestedModel, sourceModelIDs...)
 		}
 	}
-	deferCodexIntNorm := IsCodexUserAgent(headers) &&
+	extraCodexUAs := codexExtraUserAgents(cfg)
+	deferCodexIntNorm := IsCodexUserAgent(headers, extraCodexUAs...) &&
 		isCopilotModelSensitiveCodexIntNorm(targetExecutor, protocol) &&
 		root == "" &&
 		hasPayloadRules &&
 		len(candidates) > 0 &&
 		payloadRulesMayWriteModel(rules, protocol, fromProtocol, headers, candidates, root, modelPath)
-	if !deferCodexIntNorm && IsCodexUserAgent(headers) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, protocol, model) {
+	if !deferCodexIntNorm && IsCodexUserAgent(headers, extraCodexUAs...) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, protocol, model) {
 		if NormalizeCodexToolIntegerTypesDocWithOptions(doc, headers, CodexToolIntegerNormalizationOptions{
 			ResolveToolName: hooks.resolveCodexToolName,
+			ExtraUserAgents: extraCodexUAs,
 		}) {
 			mutated = true
 		}
@@ -345,6 +361,7 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 							return userTouchedPayloadPath(userWrittenPaths, typePath)
 						},
 						ResolveToolName: hooks.resolveCodexToolName,
+						ExtraUserAgents: extraCodexUAs,
 						OnChange: func(typePath, previousRaw string) {
 							if normalizedSlots == nil {
 								normalizedSlots = make(map[string]string)
@@ -713,10 +730,10 @@ func codexConfiguredPayloadIncompatibleWithAutoImageGenDoc(doc *ojson.Doc, root,
 		configuredModel = strings.TrimSpace(fallbackModel)
 	}
 	modelName := strings.TrimSpace(thinking.ParseSuffix(configuredModel).ModelName)
-	if CodexResponsesLiteRequestForAuthDoc(doc, modelName, auth, headers) {
+	if CodexModelSkipsAutoImageGeneration(modelName) {
 		return true
 	}
-	if strings.HasSuffix(strings.ToLower(modelName), "spark") {
+	if CodexResponsesLiteRequestForAuthDoc(doc, modelName, auth, headers) {
 		return true
 	}
 	return CodexModelUsesResponsesLite(modelName) && CodexRequestHasReasoningForHostedImageDoc(doc, configuredModel)
